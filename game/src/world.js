@@ -1,195 +1,481 @@
-// HARVESTIDE — the world: state, seasons, growth, weeds, wither, festival.
-// One job: the simulation. DOM-free on purpose: drive.mjs runs it in Node, and
-// the browser renders it. Rendering never mutates state; input only issues commands.
+// HARVESTIDE v2 — the world: state, seasons, growth, weeds, pests,
+// festivals, ribbons and the win/lose line. Pure logic, no DOM: the same
+// step function runs in the browser loop and in the Node self-test.
+// Fixed timestep (STEP), seeded RNG only — a run replays identically.
+
 import {
-  BED_COUNT, CAN_CAPACITY, FESTIVAL_BONUS_PER_PUMPKIN, LOSE_WITHERED,
-  SEASON_SECONDS, SEED_DEFAULT, START_TILLED, WEATHER, WEED_SPAWN_SECONDS,
-  WEED_WITHER_SECONDS, RIPE_WITHER_SECONDS, WET_DRY_SECONDS, WIN_GOLD,
-  WIN_HARVEST, CROPS, gradeFor,
+  SEED, STEP, SEASON_SECONDS, SEASONS, PLOT_COUNT, PLOTS_TILLED_START,
+  CAN_MAX, SPRAY_MAX, SPRAY_REFILL_GOLD, WIN_HARVEST, WIN_GOLD,
+  LOSE_WITHERED, WEED_EVERY_S, WEED_WITHER_S, PEST_EVERY_S,
+  PEST_WITHER_S, RIPE_WITHER_S, WEATHER, WINTER_PREMIUM, FESTIVALS,
+  GARDEN_X, GARDEN_Y, PLOT_W, PLOT_H, PLOT_GAP_X, PLOT_GAP_Y,
+  PLOTS_COLS,
 } from './config.js';
-import { makeRng, rngInt } from './random.js';
-import { stageOf } from './crops.js';
-import { freshInventory } from './inventory.js';
+import { makeRng, pickIndex } from './random.js';
+import { CROPS, CROP_KEYS, SEED_PACKS, RIBBONS, stageOf } from './crops.js';
+import {
+  makeInventory, spendSeed, addSeeds, recordHarvest, recordWithered,
+  distinctCropsHarvested,
+} from './inventory.js';
+import { makePest, PEST_KEYS, pestWithersCrop } from './pests.js';
 
-// Garden geometry (canvas 1280x800). Beds: 4 cols x 2 rows; first row tilled.
-export const BED_W = 200;
-export const BED_H = 120;
-export const BED_RECTS = [];
-for (let i = 0; i < BED_COUNT; i++) {
-  const col = i % 4;
-  const row = Math.floor(i / 4);
-  BED_RECTS.push({ x: 200 + col * 220, y: 150 + row * 160, w: BED_W, h: BED_H,
-    cx: 300 + col * 220, cy: 210 + row * 160 });
-}
-export const WELL_RECT = { x: 60, y: 170, w: 110, h: 110, cx: 115, cy: 225 };
-export const STALL_RECT = { x: 1110, y: 160, w: 150, h: 130, cx: 1185, cy: 225 };
-export const PLAYER_START = { x: 640, y: 480 };
-
-function freshBed(i) {
-  return { tilled: i < START_TILLED, crop: null, growth: 0, wet: 0,
-    weed: false, weedT: 0, ripeT: 0, withered: false };
-}
-
-export function newRun(seed) {
-  const s = seed === undefined ? SEED_DEFAULT : seed;
+export function bedCenter(index) {
+  const col = index % PLOTS_COLS;
+  const row = Math.floor(index / PLOTS_COLS);
   return {
-    seed: s,
-    rng: makeRng(s),
-    time: 0,
-    season: 0,
-    seasonT: 0,
-    beds: Array.from({ length: BED_COUNT }, (_, i) => freshBed(i)),
-    player: { x: PLAYER_START.x, y: PLAYER_START.y, tool: 'can', water: CAN_CAPACITY, moveTarget: null },
-    inv: freshInventory(),
-    harvestedTotal: 0,
-    withered: 0,
-    pumpkinsTotal: 0,
-    autumnPumpkins: 0,
-    seasonPumpkinsPlanted: 0,
-    festivalBonus: 0,
-    perSeason: [0, 1, 2, 3].map(() => ({ harvested: 0, withered: 0 })),
-    ribbons: { firstSprout: false, greenThumb: false, bountiful: false,
-      festivalPrize: false, weedFree: false, goldenPumpkin: false },
-    phase: 'menu',
-    choiceFor: -1,
-    paused: false,
-    frozen: false,
-    muted: false,
-    won: false,
-    grade: '-',
-    loseReason: '',
-    weedIn: WEED_SPAWN_SECONDS,
-    sproutSeen: false,
+    x: GARDEN_X + col * (PLOT_W + PLOT_GAP_X) + PLOT_W / 2,
+    y: GARDEN_Y + row * (PLOT_H + PLOT_GAP_Y) + PLOT_H / 2,
   };
 }
 
-export function startRun(state) {
-  state.phase = 'play';
+export function createWorld(seed) {
+  const rng = makeRng(seed);
+  const beds = [];
+  for (let i = 0; i < PLOT_COUNT; i += 1) {
+    beds.push({
+      tilled: i < PLOTS_TILLED_START,
+      crop: null, // { key, growth, wet, ripeAge }
+      weed: null, // { age }
+      pest: null, // { kind, age, wobble }
+      soilShade: (seed + i * 7 + Math.floor(i / 4) * 3) % 4,
+    });
+  }
+  const ribbons = {};
+  for (const r of RIBBONS) ribbons[r.key] = false;
+  return {
+    seed,
+    rng,
+    tick: 0,
+    time: 0,
+    seasonIndex: 0,
+    seasonTime: 0,
+    beds,
+    inv: makeInventory(),
+    stock: {}, // unsold harvested crops by type (sell at the stall)
+    player: { x: GARDEN_X + PLOT_W / 2, y: GARDEN_Y + PLOT_H * 2 + 60, tool: 'can', cropSel: 'tomato', moveTarget: null },
+    weedTimer: WEED_EVERY_S,
+    pestTimer: PEST_EVERY_S,
+    phase: 'menu', // menu | play | choice | end
+    choiceSeason: null,
+    result: null, // 'win' | 'lose'
+    grade: null,
+    ribbons,
+    ribbonsEarned: 0,
+    pestsCleared: 0,
+    weedsCleared: 0,
+    pumpkinsTotal: 0,
+    autumnPumpkins: 0,
+    springFairBonus: 0,
+    harvestFestivalBonus: 0,
+    seasonWitheredStart: 0,
+    toast: '',
+    toastT: 0,
+    endStats: null,
+    choiceGoldAtOpen: 0,
+    choiceHarvestAtOpen: 0,
+  };
 }
 
-function witherBed(state, i) {
-  const bed = state.beds[i];
-  bed.crop = null;
-  bed.growth = 0;
-  bed.ripeT = 0;
-  bed.weed = false;
-  bed.weedT = 0;
-  bed.withered = true;
-  state.withered += 1;
-  state.perSeason[state.season].withered += 1;
-  if (state.withered >= LOSE_WITHERED) {
-    state.phase = 'end';
-    state.won = false;
-    state.grade = '-';
-    state.loseReason = 'withered';
+export function resetWorld(state) {
+  const fresh = createWorld(state.seed);
+  for (const key of Object.keys(fresh)) state[key] = fresh[key];
+}
+
+export function seasonName(state) {
+  return SEASONS[state.seasonIndex];
+}
+
+export function weatherNow(state) {
+  return WEATHER[state.seasonIndex];
+}
+
+export function seasonTimeLeft(state) {
+  return Math.max(0, SEASON_SECONDS - state.seasonTime);
+}
+
+export function stockCount(state) {
+  let n = 0;
+  for (const key of CROP_KEYS) n += state.stock[key] || 0;
+  return n;
+}
+
+function awardRibbon(state, key) {
+  if (!state.ribbons[key]) {
+    state.ribbons[key] = true;
+    state.ribbonsEarned += 1;
+    return true;
+  }
+  return false;
+}
+
+function checkRibbons(state) {
+  const inv = state.inv;
+  if (state.ribbonsEarned < RIBBONS.length) {
+    for (const bed of state.beds) {
+      if (bed.crop && stageOf(bed.crop.growth) >= 1) awardRibbon(state, 'firstSprout');
+    }
+    if (inv.harvestedTotal >= 1) awardRibbon(state, 'greenThumb');
+    if (inv.harvestedTotal >= WIN_HARVEST) awardRibbon(state, 'bountiful');
+    if (state.autumnPumpkins >= 3) awardRibbon(state, 'festivalPrize');
+    if (state.pumpkinsTotal >= 3) awardRibbon(state, 'goldenPumpkin');
+    if (state.pestsCleared >= 3) awardRibbon(state, 'pestPatrol');
+    if (distinctCropsHarvested(inv) >= CROP_KEYS.length) awardRibbon(state, 'twelveCrop');
+    if (inv.harvestedBySeason[0] >= 3) awardRibbon(state, 'springFair');
+    if (state.beds.every((b) => b.tilled)) awardRibbon(state, 'fullField');
   }
 }
 
-function spawnWeed(state) {
-  // A weed lands on a random dry bed, preferring one with a crop.
-  const dry = [];
-  const dryCrop = [];
-  state.beds.forEach((bed, i) => {
-    if (!bed.tilled || bed.weed || bed.withered || bed.wet > 0.01) return;
-    if (bed.crop) dryCrop.push(i);
-    else dry.push(i);
-  });
-  const pool = dryCrop.length > 0 ? dryCrop : dry;
-  if (pool.length === 0) return;
-  const i = pool[rngInt(state.rng, pool.length)];
-  state.beds[i].weed = true;
-  state.beds[i].weedT = 0;
+function witherCrop(state, bed, seasonIndex) {
+  bed.crop = null;
+  bed.pest = null;
+  bed.weed = null;
+  recordWithered(state.inv, seasonIndex);
 }
 
 function endSeason(state) {
-  const s = state.season;
-  // A full season with nothing withered earns the weed-free ribbon.
-  if (state.perSeason[s].withered === 0) state.ribbons.weedFree = true;
-  if (s === 2) {
-    // Harvest Festival at the end of Autumn: +3 gold per pumpkin harvested in Autumn.
-    state.festivalBonus = FESTIVAL_BONUS_PER_PUMPKIN * state.autumnPumpkins;
-    state.inv.gold += state.festivalBonus;
-    if (state.autumnPumpkins >= 3) state.ribbons.festivalPrize = true;
+  const s = state.seasonIndex;
+  const inv = state.inv;
+  // A full season with zero withered earns WEED-FREE SEASON.
+  if (inv.witheredBySeason[s] === 0) awardRibbon(state, 'weedFree');
+  // Festivals pay at the end of their season.
+  for (const fest of FESTIVALS) {
+    if (fest.season !== s) continue;
+    if (fest.key === 'springFair') {
+      const bonus = fest.bonusPer * inv.harvestedBySeason[0];
+      state.springFairBonus = bonus;
+      inv.gold += bonus;
+    }
+    if (fest.key === 'harvestFestival') {
+      const bonus = fest.bonusPer * state.autumnPumpkins;
+      state.harvestFestivalBonus = bonus;
+      inv.gold += bonus;
+    }
   }
-  if (s === 3) {
-    // The year ends: win is harvest >= 12 AND gold >= 40.
-    state.won = state.harvestedTotal >= WIN_HARVEST && state.inv.gold >= WIN_GOLD;
-    state.grade = gradeFor(state.harvestedTotal, state.inv.gold);
-    state.phase = 'end';
+  if (s >= SEASONS.length - 1) {
+    finishRun(state);
     return;
   }
-  state.season = s + 1;
-  state.seasonT = 0;
-  state.seasonPumpkinsPlanted = 0;
-  state.phase = 'choice';
-  state.choiceFor = state.season;
+  state.seasonIndex = s + 1;
+  state.seasonTime = 0;
+  // The Autumn choice opens at the start of Autumn, before play resumes.
+  if (state.seasonIndex === 2) {
+    state.phase = 'choice';
+    state.choiceSeason = 2;
+    state.choiceGoldAtOpen = inv.gold;
+    state.choiceHarvestAtOpen = inv.harvestedTotal;
+  }
 }
 
-// One fixed step (dt = 1/60). Only advances while the game is in play.
-export function tick(state, dt) {
-  if (state.phase !== 'play' || state.frozen || state.paused) return;
-  state.time += dt;
-  state.seasonT += dt;
-  const weather = WEATHER[state.season];
-  for (const bed of state.beds) {
-    if (!bed.tilled) continue;
-    // Spring rain keeps every bed wet; otherwise beds dry out (Summer 2x faster).
-    if (weather.id === 'rain') bed.wet = 1;
-    else if (bed.wet > 0) bed.wet = Math.max(0, bed.wet - (dt / WET_DRY_SECONDS) * weather.dryMul);
-    if (bed.crop && bed.wet > 0 && !bed.withered) {
-      bed.growth = Math.min(1, bed.growth + (dt * weather.growth) / CROPS[bed.crop].grow);
-      if (!state.sproutSeen && stageOf(bed.growth) >= 1) {
-        state.sproutSeen = true;
-        state.ribbons.firstSprout = true;
-      }
+export function resolveChoice(state, packIndex) {
+  if (state.phase !== 'choice') return false;
+  if (packIndex >= 0 && packIndex < SEED_PACKS.length) {
+    const pack = SEED_PACKS[packIndex];
+    if (state.inv.gold >= pack.price) {
+      state.inv.gold -= pack.price;
+      addSeeds(state.inv, pack.crop, pack.seeds);
+      state.toast = `${pack.name}: -${pack.price} gold, +${pack.seeds} ${pack.crop} seeds`;
+      state.toastT = 3;
+    } else {
+      state.toast = 'Not enough gold for that pack.';
+      state.toastT = 2;
+      return false;
     }
-    if (bed.crop && bed.growth >= 1) {
-      bed.ripeT += dt;
-      if (bed.ripeT >= RIPE_WITHER_SECONDS) witherBed(state, state.beds.indexOf(bed));
-    }
-    if (bed.weed) {
-      bed.weedT += dt;
-      if (bed.weedT >= WEED_WITHER_SECONDS && bed.crop) witherBed(state, state.beds.indexOf(bed));
-    }
-    if (state.phase !== 'play') return;
   }
-  state.weedIn -= dt;
-  if (state.weedIn <= 0) {
-    spawnWeed(state);
-    state.weedIn = WEED_SPAWN_SECONDS;
-  }
-  if (state.seasonT >= SEASON_SECONDS) endSeason(state);
+  state.phase = 'play';
+  state.choiceSeason = null;
+  return true;
 }
 
-// The part of the state that decides a run (for determinism checks + save).
-export function serializable(state) {
-  return {
-    seed: state.seed, time: state.time, season: state.season, seasonT: state.seasonT,
-    beds: state.beds, inv: state.inv, harvestedTotal: state.harvestedTotal,
-    withered: state.withered, pumpkinsTotal: state.pumpkinsTotal,
-    autumnPumpkins: state.autumnPumpkins, festivalBonus: state.festivalBonus,
-    perSeason: state.perSeason, ribbons: state.ribbons, phase: state.phase,
-    won: state.won, grade: state.grade, rng: state.rng,
+function gradeOf(harvested, gold) {
+  if (harvested >= 18 && gold >= 80) return 'S';
+  if (harvested >= 14 && gold >= 55) return 'A';
+  return 'B';
+}
+
+function finishRun(state) {
+  const inv = state.inv;
+  const win = inv.harvestedTotal >= WIN_HARVEST && inv.gold >= WIN_GOLD;
+  state.result = win ? 'win' : 'lose';
+  state.grade = gradeOf(inv.harvestedTotal, inv.gold);
+  state.phase = 'end';
+  state.endStats = {
+    harvested: inv.harvestedTotal,
+    gold: inv.gold,
+    withered: inv.withered,
+    bySeason: inv.harvestedBySeason.slice(),
+    witheredBySeason: inv.witheredBySeason.slice(),
+    springFairBonus: state.springFairBonus,
+    harvestFestivalBonus: state.harvestFestivalBonus,
+    pumpkins: state.pumpkinsTotal,
+    pestsCleared: state.pestsCleared,
+    weedsCleared: state.weedsCleared,
+    ribbonsEarned: state.ribbonsEarned,
+    grade: state.grade,
+    result: state.result,
+    seed: state.seed,
   };
 }
 
-export function stateHash(state) {
-  const json = JSON.stringify(serializable(state));
-  let h = 5381;
-  for (let i = 0; i < json.length; i++) h = ((h << 5) + h + json.charCodeAt(i)) >>> 0;
-  return h.toString(16);
+function spawnWeed(state) {
+  const dry = [];
+  for (let i = 0; i < state.beds.length; i += 1) {
+    const bed = state.beds[i];
+    if (bed.tilled && !bed.weed && (!bed.crop || bed.crop.wet < 0.5)) dry.push(i);
+  }
+  if (dry.length === 0) return;
+  const bed = state.beds[dry[pickIndex(state.rng, dry.length)]];
+  bed.weed = { age: 0 };
 }
 
-export function stageCounts(state) {
-  const counts = [0, 0, 0, 0];
-  let empty = 0;
-  let ripePumpkin = 0;
-  let ripeTomato = 0;
-  for (const bed of state.beds) {
-    if (!bed.crop) { empty += 1; continue; }
-    counts[stageOf(bed.growth)] += 1;
-    if (stageOf(bed.growth) === 3 && bed.crop === 'pumpkin') ripePumpkin += 1;
-    if (stageOf(bed.growth) === 3 && bed.crop === 'tomato') ripeTomato += 1;
+function spawnPest(state) {
+  const withCrop = [];
+  for (let i = 0; i < state.beds.length; i += 1) {
+    const bed = state.beds[i];
+    if (bed.crop && !bed.pest) withCrop.push(i);
   }
-  return { stages: counts, empty, ripePumpkin, ripeTomato };
+  if (withCrop.length === 0) return;
+  const bed = state.beds[withCrop[pickIndex(state.rng, withCrop.length)]];
+  bed.pest = makePest(PEST_KEYS[pickIndex(state.rng, PEST_KEYS.length)], state.rng);
+}
+
+// One fixed-timestep tick. `input` is { mx, my, tend } from the player
+// (keyboard, mouse or autopilot); growth, spawns and the season clock run here.
+export function stepWorld(state, dt, input) {
+  if (state.phase === 'menu' || state.phase === 'end') return;
+  if (state.phase === 'choice') return; // the clock pauses while choosing
+
+  state.tick += 1;
+  state.time += dt;
+  state.seasonTime += dt;
+  if (state.toastT > 0) state.toastT -= dt;
+
+  // --- player movement + tend (player.js owns the verbs) ---
+  // Imported lazily through the injected hooks to keep this module DOM-free
+  // and free of a circular import: the caller passes the resolved actions.
+  if (input && typeof input.apply === 'function') input.apply(state, dt);
+
+  const weather = weatherNow(state);
+  const inv = state.inv;
+
+  // --- growth, drying, weeds, pests, ripening ---
+  for (const bed of state.beds) {
+    if (!bed.crop) continue;
+    const crop = bed.crop;
+    // Rain re-wets; otherwise beds dry out (faster in Summer heat).
+    if (state.seasonIndex === 0) crop.wet = Math.min(1, crop.wet + dt * 0.25);
+    else crop.wet = Math.max(0, crop.wet - dt * (1 / 45) * weather.dry);
+    const blocked = bed.pest !== null || bed.weed !== null;
+    if (!blocked && crop.wet > 0.15 && crop.growth < 1) {
+      crop.growth = Math.min(1, crop.growth + dt * weather.growth / CROPS[crop.key].growS);
+    }
+    if (crop.growth >= 1) {
+      crop.ripeAge += dt;
+      if (crop.ripeAge >= RIPE_WITHER_S) witherCrop(state, bed, state.seasonIndex);
+    }
+    if (bed.weed) {
+      bed.weed.age += dt;
+      if (bed.weed.age >= WEED_WITHER_S) witherCrop(state, bed, state.seasonIndex);
+    }
+    if (bed.pest) {
+      bed.pest.age += dt;
+      if (pestWithersCrop(bed.pest)) witherCrop(state, bed, state.seasonIndex);
+    }
+  }
+
+  // --- spawns ---
+  state.weedTimer -= dt;
+  if (state.weedTimer <= 0) {
+    state.weedTimer = WEED_EVERY_S;
+    spawnWeed(state);
+  }
+  state.pestTimer -= dt;
+  if (state.pestTimer <= 0) {
+    state.pestTimer = PEST_EVERY_S;
+    spawnPest(state);
+  }
+
+  checkRibbons(state);
+
+  // --- lose check: too many withered crops ends the year at once ---
+  if (inv.withered >= LOSE_WITHERED && state.phase === 'play') {
+    finishRun(state);
+    return;
+  }
+
+  // --- season clock ---
+  if (state.seasonTime >= SEASON_SECONDS) {
+    endSeason(state);
+  }
+}
+
+// --- player verbs (kept here so the sim and the browser share one truth) ---
+
+export function nearestBed(state, x, y, maxDist) {
+  let best = -1;
+  let bestD = maxDist;
+  for (let i = 0; i < state.beds.length; i += 1) {
+    const c = bedCenter(i);
+    const d = Math.hypot(c.x - x, c.y - y);
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
+export function tendBed(state, bedIndex) {
+  const bed = state.beds[bedIndex];
+  if (!bed) return 'nothing';
+  const tool = state.player.tool;
+  const inv = state.inv;
+  if (tool === 'hoe') {
+    if (!bed.tilled) {
+      bed.tilled = true;
+      state.toast = 'Tilled a new plot.';
+      state.toastT = 1.5;
+      checkRibbons(state);
+      return 'till';
+    }
+    if (bed.weed) {
+      bed.weed = null;
+      state.weedsCleared += 1;
+      state.toast = 'Weed cleared.';
+      state.toastT = 1.5;
+      return 'weed';
+    }
+    return 'nothing';
+  }
+  if (tool === 'spray') {
+    if (bed.pest) {
+      if (inv.spray <= 0) {
+        state.toast = 'Spray empty — refill at the well (2 gold).';
+        state.toastT = 2;
+        return 'empty';
+      }
+      inv.spray -= 1;
+      bed.pest = null;
+      state.pestsCleared += 1;
+      state.toast = 'Pest sprayed.';
+      state.toastT = 1.5;
+      checkRibbons(state);
+      return 'spray';
+    }
+    return 'nothing';
+  }
+  // watering can
+  if (bed.crop) {
+    if (bed.crop.growth >= 1) {
+      return harvestBed(state, bedIndex);
+    }
+    if (inv.water <= 0) {
+      state.toast = 'Can is empty — refill at the well.';
+      state.toastT = 2;
+      return 'empty';
+    }
+    if (bed.crop.wet >= 0.99) return 'nothing';
+    inv.water -= 1;
+    bed.crop.wet = 1;
+    return 'water';
+  }
+  if (bed.tilled) {
+    const sel = state.player.cropSel;
+    if (!spendSeed(inv, sel)) {
+      state.toast = `No ${sel} seeds left.`;
+      state.toastT = 2;
+      return 'noseed';
+    }
+    bed.crop = { key: sel, growth: 0, wet: 0.6, ripeAge: 0 };
+    state.toast = `Planted ${CROPS[sel].name}.`;
+    state.toastT = 1.5;
+    return 'plant';
+  }
+  return 'nothing';
+}
+
+export function harvestBed(state, bedIndex) {
+  const bed = state.beds[bedIndex];
+  if (!bed || !bed.crop || bed.crop.growth < 1) return 'nothing';
+  const key = bed.crop.key;
+  bed.crop = null;
+  state.stock[key] = (state.stock[key] || 0) + 1;
+  recordHarvest(state.inv, key, state.seasonIndex);
+  if (key === 'pumpkin') {
+    state.pumpkinsTotal += 1;
+    if (state.seasonIndex === 2) state.autumnPumpkins += 1;
+  }
+  state.toast = `Harvested ${CROPS[key].name} (+1). Sell at the stall.`;
+  state.toastT = 1.5;
+  checkRibbons(state);
+  return 'harvest';
+}
+
+export function sellStock(state) {
+  const inv = state.inv;
+  let gold = 0;
+  let n = 0;
+  for (const key of CROP_KEYS) {
+    const count = state.stock[key] || 0;
+    if (count === 0) continue;
+    let price = CROPS[key].sellGold;
+    if (state.seasonIndex === 3) price += WINTER_PREMIUM;
+    gold += price * count;
+    n += count;
+    state.stock[key] = 0;
+  }
+  if (n === 0) return 'nothing';
+  inv.gold += gold;
+  inv.soldTotal += n;
+  state.toast = `Sold ${n} crops for ${gold} gold.`;
+  state.toastT = 2;
+  return 'sell';
+}
+
+export function refillAtWell(state) {
+  const inv = state.inv;
+  if (inv.water < CAN_MAX) {
+    inv.water = CAN_MAX;
+    state.toast = 'Can refilled at the well.';
+    state.toastT = 1.5;
+    return 'water-refill';
+  }
+  if (inv.spray < SPRAY_MAX && inv.gold >= SPRAY_REFILL_GOLD) {
+    inv.gold -= SPRAY_REFILL_GOLD;
+    inv.spray = SPRAY_MAX;
+    state.toast = `Spray refilled (-${SPRAY_REFILL_GOLD} gold).`;
+    state.toastT = 1.5;
+    return 'spray-refill';
+  }
+  if (inv.spray < SPRAY_MAX) {
+    state.toast = 'Need 2 gold to refill the spray.';
+    state.toastT = 2;
+    return 'nogold';
+  }
+  return 'nothing';
+}
+
+export function snapshot(state) {
+  return JSON.parse(JSON.stringify({
+    seed: state.seed,
+    tick: state.tick,
+    time: state.time,
+    seasonIndex: state.seasonIndex,
+    seasonTime: state.seasonTime,
+    beds: state.beds.map((b) => ({
+      tilled: b.tilled,
+      crop: b.crop ? { key: b.crop.key, growth: +b.crop.growth.toFixed(3), wet: +b.crop.wet.toFixed(2) } : null,
+      weed: !!b.weed,
+      pest: b.pest ? b.pest.kind : null,
+    })),
+    gold: state.inv.gold,
+    water: state.inv.water,
+    spray: state.inv.spray,
+    seeds: state.inv.seeds,
+    harvested: state.inv.harvestedTotal,
+    withered: state.inv.withered,
+    pestsCleared: state.pestsCleared,
+    ribbons: state.ribbonsEarned,
+    phase: state.phase,
+    result: state.result,
+  }));
 }

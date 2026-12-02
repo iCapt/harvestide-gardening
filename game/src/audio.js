@@ -1,43 +1,56 @@
-// HARVESTIDE — original WebAudio bleeps. One job: tiny sounds, no sound files.
-// Created lazily on the first user gesture; silent when the context is unavailable.
-export function createAudio() {
-  let ctx = null;
-  let muted = false;
-  const NOTES = {
-    plant: 520, water: 660, harvest: 780, sell: 880, hoe: 300, ribbon: 990, error: 180, choice: 740,
-  };
+// HARVESTIDE v2 — tiny WebAudio bleeps. Original synthesized sounds only,
+// no sound files, no network. M toggles mute.
 
-  function ensure() {
-    if (!ctx) {
-      try {
-        const AC = window.AudioContext || window.webkitAudioContext;
-        if (AC) ctx = new AC();
-      } catch (e) { ctx = null; }
-    }
-    if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
-    return ctx;
-  }
+let ctx = null;
+let muted = false;
 
-  function beep(freq, dur = 0.09) {
-    if (muted) return;
-    const c = ensure();
-    if (!c) return;
+export function ensureAudio() {
+  if (typeof window === 'undefined') return;
+  if (!ctx) {
     try {
-      const o = c.createOscillator();
-      const g = c.createGain();
-      o.type = 'sine';
-      o.frequency.value = freq;
-      g.gain.setValueAtTime(0.05, c.currentTime);
-      g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + dur);
-      o.connect(g).connect(c.destination);
-      o.start();
-      o.stop(c.currentTime + dur);
-    } catch (e) { /* sound is decoration; never break the game */ }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      ctx = new AC();
+    } catch {
+      ctx = null;
+    }
   }
+  if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
+}
 
-  return {
-    play(name) { if (NOTES[name]) beep(NOTES[name]); },
-    toggleMute() { muted = !muted; return muted; },
-    get muted() { return muted; },
+export function toggleMute() {
+  muted = !muted;
+  return muted;
+}
+
+export function isMuted() {
+  return muted;
+}
+
+export function blip(kind) {
+  if (muted || !ctx) return;
+  const table = {
+    plant: [520, 0.07],
+    water: [340, 0.09],
+    harvest: [660, 0.1],
+    sell: [880, 0.12],
+    spray: [240, 0.08],
+    till: [300, 0.08],
+    ribbon: [990, 0.16],
+    error: [160, 0.12],
   };
+  const entry = table[kind] || table.plant;
+  try {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = entry[0];
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + entry[1]);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + entry[1]);
+  } catch {
+    // Audio is decoration; a failure must never break the game.
+  }
 }

@@ -1,134 +1,210 @@
-// HARVESTIDE — the autopilot. One job: play the game well, on the same actions a
-// human uses (player.js bed actions), so a scripted run proves the real mechanics.
-// Policy: one action a second (a gardener walks between beds); succession planting
-// for pumpkins — two early in Summer, two more at Summer +30s, so they ripen
-// through Autumn instead of all on the same day.
-import { buyPack, sellAll } from './inventory.js';
-import {
-  clearWeed, clearWithered, harvestBed, plantBed, refillCan, tillBed, waterBed,
-} from './player.js';
-import { isRipe } from './crops.js';
-import { tick } from './world.js';
+// HARVESTIDE v2 — the autopilot. A deterministic policy that plays a full
+// winning run: till, plant all twelve crops, water, clear weeds and pests,
+// harvest ripe crops, sell at the stall, and pick a seed pack at the Autumn
+// choice. It is the same policy the self-test runs in Node and shots.js
+// uses to stage the four screenshots, so the run ledger is one run.
 
-const DT = 1 / 60;
+import { STEP } from './config.js';
+import { CROP_KEYS } from './crops.js';
+import { bedCenter, resolveChoice, stockCount, stepWorld } from './world.js';
+import { wellCenter, stallCenter, applyInput } from './player.js';
+import { TEND_REACH } from './player.js';
 
-function chooseCrop(state) {
-  const seeds = state.inv.seeds;
-  if (state.season === 3) return seeds.tomato > 0 ? 'tomato' : null; // Winter: only tomato can ripen
-  if (state.season === 1) {
-    // Summer: pumpkins in two waves (succession planting), then tomato, then carrot.
-    if (seeds.pumpkin > 0 && state.seasonPumpkinsPlanted < 2 && state.seasonT < 10) return 'pumpkin';
-    if (seeds.pumpkin > 0 && state.seasonPumpkinsPlanted < 4 && state.seasonT >= 30) return 'pumpkin';
-    if (seeds.tomato > 0) return 'tomato';
-    if (seeds.carrot > 0) return 'carrot';
-    return null;
+export function makeAutopilot() {
+  // Planted counts are read from the world (beds + harvested + stock), never
+  // from a local counter: a tend that waters is not a planting, and counting
+  // it as one corrupts the first-round plan.
+  function plantedCount(state, key) {
+    let n = state.inv.harvestedByCrop[key] || 0;
+    n += state.stock[key] || 0;
+    for (const bed of state.beds) if (bed.crop && bed.crop.key === key) n += 1;
+    return n;
   }
-  // Spring and Autumn: fast crops first; pumpkins are saved for Summer.
-  if (seeds.tomato > 0) return 'tomato';
-  if (seeds.carrot > 0) return 'carrot';
-  return null;
-}
 
-function choosePack(state) {
-  const gold = state.inv.gold;
-  const afford = (cost) => gold >= cost;
-  if (state.choiceFor === 1) {
-    // Into Summer: pumpkin seeds feed the Autumn festival.
-    if (afford(10)) return 'pumpkin';
-    if (afford(8)) return 'carrot';
-    if (afford(6)) return 'tomato';
-    return null;
-  }
-  if (state.choiceFor === 2) {
-    // Into Autumn: fast tomatoes turn over before Winter.
-    if (afford(6)) return 'tomato';
-    if (afford(8)) return 'carrot';
-    if (afford(10)) return 'pumpkin';
-    return null;
-  }
-  // Into Winter: nothing ripens reliably — take no pack.
-  return null;
-}
-
-// One autopilot action per second. Returns false when the run is over.
-export function autopilotStep(state, dt, opts) {
-  if (state.phase === 'choice') {
-    if (opts && opts.autoChoose === false) return false;
-    const pack = choosePack(state);
-    if (pack) buyPack(state, pack);
-    state.phase = 'play';
-    return true;
-  }
-  if (state.phase !== 'play') return false;
-  state.autoCooldown = (state.autoCooldown || 0) - dt;
-  if (state.autoCooldown > 0) return true;
-  const acted = autopilotAct(state);
-  if (acted) state.autoCooldown = 1;
-  return true;
-}
-
-function autopilotAct(state) {
-  const beds = state.beds;
-  // 1. Dead crops and weeds first — they wither the garden.
-  for (let i = 0; i < beds.length; i++) if (beds[i].withered) return clearWithered(state, i);
-  for (let i = 0; i < beds.length; i++) if (beds[i].weed) return clearWeed(state, i);
-  // 2. Harvest what is ripe.
-  for (let i = 0; i < beds.length; i++) if (isRipe(beds[i])) return harvestBed(state, i);
-  // 3. Water dry planted beds (refill at the well when the can is empty).
-  for (let i = 0; i < beds.length; i++) {
-    if (beds[i].crop && !beds[i].withered && beds[i].wet < 0.5) {
-      if (state.player.water <= 0) return refillCan(state);
-      return waterBed(state, i);
+  function bedList(state, test) {
+    const out = [];
+    for (let i = 0; i < state.beds.length; i += 1) {
+      if (test(state.beds[i], i)) out.push(i);
     }
+    return out;
   }
-  // 4. Plant empty tilled beds.
-  for (let i = 0; i < beds.length; i++) {
-    if (beds[i].tilled && !beds[i].crop && !beds[i].withered) {
+
+  function nearest(state, indices) {
+    let best = -1;
+    let bestD = Infinity;
+    for (const i of indices) {
+      const c = bedCenter(i);
+      const d = Math.hypot(c.x - state.player.x, c.y - state.player.y);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  function moveTo(state, point) {
+    const p = state.player;
+    const dx = point.x - p.x;
+    const dy = point.y - p.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 8) return { mx: 0, my: 0, arrived: true };
+    return { mx: dx / d, my: dy / d, arrived: false };
+  }
+
+  function goBed(state, index) {
+    const c = bedCenter(index);
+    const d = Math.hypot(c.x - state.player.x, c.y - state.player.y);
+    if (d <= TEND_REACH) return { mx: 0, my: 0, tend: true };
+    const m = moveTo(state, c);
+    return { mx: m.mx, my: m.my, tend: false };
+  }
+
+  function goPoint(state, point, radius) {
+    const d = Math.hypot(point.x - state.player.x, point.y - state.player.y);
+    if (d <= radius) return { mx: 0, my: 0, tend: true };
+    const m = moveTo(state, point);
+    return { mx: m.mx, my: m.my, tend: false };
+  }
+
+  // Which crop goes into the next empty bed? First round: one of each type
+  // except pumpkin (saved for Summer, so it ripens in Autumn for the
+  // festival). Then fast crops, pumpkins in Summer, only fast crops in Winter.
+  function chooseCrop(state) {
+    const inv = state.inv;
+    const season = state.seasonIndex;
+    const firstRound = [
+      'tomato', 'bean', 'corn', 'carrot', 'strawberry',
+      'lettuce', 'pepper', 'onion', 'potato', 'cucumber', 'blueberry',
+    ];
+    for (const key of firstRound) {
+      if (plantedCount(state, key) === 0 && (inv.seeds[key] || 0) > 0) return key;
+    }
+    if (season === 1 && plantedCount(state, 'pumpkin') < 3 && (inv.seeds.pumpkin || 0) > 0) return 'pumpkin';
+    if (season === 3) {
+      for (const key of ['bean', 'tomato', 'lettuce']) {
+        if ((inv.seeds[key] || 0) > 0) return key;
+      }
+    }
+    if (season >= 1 && plantedCount(state, 'pumpkin') < 3 && (inv.seeds.pumpkin || 0) > 0) return 'pumpkin';
+    const fast = [
+      'bean', 'tomato', 'lettuce', 'pepper', 'onion',
+      'corn', 'carrot', 'cucumber', 'strawberry', 'blueberry',
+    ];
+    let best = null;
+    let bestN = Infinity;
+    for (const key of fast) {
+      if ((inv.seeds[key] || 0) > 0 && plantedCount(state, key) < bestN) {
+        bestN = plantedCount(state, key);
+        best = key;
+      }
+    }
+    if (best) return best;
+    for (const key of CROP_KEYS) if ((inv.seeds[key] || 0) > 0) return key;
+    return null;
+  }
+
+  function pickPack(state) {
+    const gold = state.inv.gold;
+    if (gold >= 10) return 2; // strawberry pack
+    if (gold >= 6) return 1; // corn pack
+    if (gold >= 5) return 0; // bean pack
+    return -1; // skip
+  }
+
+  // One tick of intent. The driver calls this, then steps the world with
+  // the returned { mx, my, tend } (the world applies movement + tend).
+  function intent(state) {
+    if (state.phase === 'choice') {
+      resolveChoice(state, pickPack(state));
+      return { mx: 0, my: 0, tend: false };
+    }
+    if (state.phase !== 'play') return { mx: 0, my: 0, tend: false };
+
+    const p = state.player;
+    const inv = state.inv;
+
+    // 1. Ripe crops first — a ripe crop withers after 30 s.
+    const ripe = bedList(state, (b) => b.crop && b.crop.growth >= 1);
+    if (ripe.length > 0) {
+      p.tool = 'can';
+      return goBed(state, nearest(state, ripe));
+    }
+    // 2. Pests — a pest withers its crop after 30 s.
+    const pests = bedList(state, (b) => b.pest !== null);
+    if (pests.length > 0) {
+      if (inv.spray <= 0) {
+        if (inv.gold >= 2) return goPoint(state, wellCenter(), 80);
+      } else {
+        p.tool = 'spray';
+        return goBed(state, nearest(state, pests));
+      }
+    }
+    // 3. Weeds.
+    const weeds = bedList(state, (b) => b.weed !== null);
+    if (weeds.length > 0) {
+      p.tool = 'hoe';
+      return goBed(state, nearest(state, weeds));
+    }
+    // 4. Empty can with thirsty crops — refill at the well (free).
+    const thirsty = bedList(state, (b) => b.crop && b.crop.growth < 1 && b.crop.wet < 0.5);
+    if (thirsty.length > 0 && inv.water <= 0) {
+      p.tool = 'can';
+      return goPoint(state, wellCenter(), 80);
+    }
+    // 5. Water thirsty crops.
+    if (thirsty.length > 0) {
+      p.tool = 'can';
+      return goBed(state, nearest(state, thirsty));
+    }
+    // 6. Sell a stockpile at the stall.
+    if (stockCount(state) >= 4) {
+      return goPoint(state, stallCenter(), 110);
+    }
+    // 7. Plant in empty tilled beds.
+    const empty = bedList(state, (b) => b.tilled && !b.crop);
+    if (empty.length > 0) {
       const crop = chooseCrop(state);
-      if (crop) return plantBed(state, i, crop);
+      if (crop) {
+        p.tool = 'can';
+        p.cropSel = crop;
+        const target = nearest(state, empty);
+        return goBed(state, target);
+      }
     }
+    // 8. Till untilled plots.
+    const untilled = bedList(state, (b) => !b.tilled);
+    if (untilled.length > 0) {
+      p.tool = 'hoe';
+      return goBed(state, nearest(state, untilled));
+    }
+    // 9. Sell whatever is left, then wait by the well.
+    if (stockCount(state) > 0) {
+      return goPoint(state, stallCenter(), 110);
+    }
+    const m = moveTo(state, { x: 380, y: 420 });
+    return { mx: m.mx, my: m.my, tend: false };
   }
-  // 5. Till the remaining beds.
-  for (let i = 0; i < beds.length; i++) if (!beds[i].tilled) return tillBed(state, i);
-  // 6. Sell the harvest (same inventory path as the stall).
-  const unsold = state.inv.harvest.tomato + state.inv.harvest.carrot + state.inv.harvest.pumpkin;
-  if (unsold > 0) {
-    sellAll(state);
-    return true;
-  }
-  return false;
+
+  return { intent };
 }
 
-// Run the autopilot until sim time `until`, the year ends, or (with autoChoose
-// false) a season-change choice appears. onSecond(state) fires each sim second.
-export function runAutopilot(state, until, opts = {}) {
-  let lastSecond = -1;
-  let guard = 0;
-  while (state.time < until && state.phase !== 'end' && guard < 60000) {
-    guard += 1;
-    if (!autopilotStep(state, DT, opts)) break;
-    tick(state, DT);
-    const s = Math.floor(state.time);
-    if (s !== lastSecond) {
-      lastSecond = s;
-      if (opts.onSecond) opts.onSecond(state);
-    }
+// Play a full run with a fresh autopilot. Returns ticks run + a planted
+// snapshot (per crop: harvested + stock + still growing) proving the
+// planting plan ran.
+export function runWinRun(state) {
+  const pilot = makeAutopilot();
+  const maxTicks = Math.ceil(260 / STEP);
+  let n = 0;
+  while (n < maxTicks && state.phase !== 'end') {
+    const it = pilot.intent(state);
+    stepWorld(state, STEP, { apply: (s, dt) => applyInput(s, dt, it) });
+    n += 1;
   }
-  return state;
-}
-
-export function winRunSummary(state) {
-  return {
-    harvested: state.harvestedTotal,
-    gold: state.inv.gold,
-    grade: state.grade,
-    won: state.won,
-    withered: state.withered,
-    pumpkins: state.pumpkinsTotal,
-    autumnPumpkins: state.autumnPumpkins,
-    festivalBonus: state.festivalBonus,
-    perSeason: state.perSeason.map((p) => ({ ...p })),
-    ribbons: { ...state.ribbons },
-    time: state.time,
-  };
+  const planted = {};
+  for (const key of CROP_KEYS) {
+    planted[key] = (state.inv.harvestedByCrop[key] || 0) + (state.stock[key] || 0);
+    for (const bed of state.beds) if (bed.crop && bed.crop.key === key) planted[key] += 1;
+  }
+  return { ticks: n, planted };
 }

@@ -1,188 +1,98 @@
-// HARVESTIDE — the gardener: movement, tools, tending. One job: every action the
-// player (or the autopilot) can take on a bed, the well, or the stall. The bed-level
-// actions are shared by the human tend() path and the autopilot — one code path,
-// so a scripted run proves the same mechanics a human plays.
-import { BED_RECTS, STALL_RECT, WELL_RECT } from './world.js';
-import { CAN_CAPACITY, CROPS } from './config.js';
-import { isRipe } from './crops.js';
-import { sellAll, unsoldCount } from './inventory.js';
+// HARVESTIDE v2 — the gardener: movement, tool selection and the tend verb.
+// The player walks anywhere in the garden area (no collision — top-down
+// tending), and `tend` acts on the nearest bed in reach. The same apply()
+// runs in the browser loop and in the headless autopilot.
 
-export const TOOLS = ['can', 'hoe', 'tomato', 'carrot', 'pumpkin'];
-export const TOOL_LABELS = { can: 'CAN', hoe: 'HOE', tomato: 'TOMATO', carrot: 'CARROT', pumpkin: 'PUMPKIN' };
-const TEND_RANGE = 130;
-const PLAYER_SPEED = 220;
+import { CANVAS_W } from './config.js';
+import { CROP_KEYS } from './crops.js';
+import {
+  bedCenter, nearestBed, tendBed, sellStock, refillAtWell,
+} from './world.js';
 
-export function setTool(state, tool) {
-  if (TOOLS.includes(tool)) state.player.tool = tool;
+export const PLAYER_SPEED = 230; // px per second
+// Reach is deliberately < half the bed spacing (118 px): from any point at
+// most ONE bed is ever in reach, so the bed the autopilot aims at is always
+// the bed the tend verb hits. A larger reach let two beds qualify and the
+// pilot aim at one while the verb hit the other — a permanent stall.
+export const TEND_REACH = 55;
+
+// Well (free water, paid spray refill) and market stall (sell) positions.
+// The garden is 6 plots wide now, so both sit in the right-hand panel.
+export const WELL = { x: 790, y: 180, w: 84, h: 84 };
+export const STALL = { x: 900, y: 160, w: 220, h: 120 };
+
+function nearPoint(state, point, radius) {
+  return Math.hypot(state.player.x - point.x, state.player.y - point.y) < radius;
 }
 
-// --- Bed-level actions (return true when something happened) ---
-
-export function tillBed(state, i) {
-  const bed = state.beds[i];
-  if (bed.tilled) return false;
-  bed.tilled = true;
-  return true;
-}
-
-export function plantBed(state, i, cropId) {
-  const bed = state.beds[i];
-  if (!bed.tilled || bed.crop || bed.withered) return false;
-  if (state.inv.seeds[cropId] <= 0) return false;
-  state.inv.seeds[cropId] -= 1;
-  bed.crop = cropId;
-  bed.growth = 0;
-  bed.ripeT = 0;
-  if (cropId === 'pumpkin') state.seasonPumpkinsPlanted += 1;
-  return true;
-}
-
-export function waterBed(state, i) {
-  const bed = state.beds[i];
-  if (!bed.crop || bed.withered || state.player.water <= 0) return false;
-  if (bed.wet >= 0.99) return false;
-  state.player.water -= 1;
-  bed.wet = 1;
-  return true;
-}
-
-export function harvestBed(state, i) {
-  const bed = state.beds[i];
-  if (!isRipe(bed)) return false;
-  const cropId = bed.crop;
-  state.inv.harvest[cropId] += 1;
-  state.harvestedTotal += 1;
-  state.perSeason[state.season].harvested += 1;
-  if (cropId === 'pumpkin') {
-    state.pumpkinsTotal += 1;
-    if (state.season === 2) state.autumnPumpkins += 1;
-  }
-  bed.crop = null;
-  bed.growth = 0;
-  bed.ripeT = 0;
-  if (!state.ribbons.greenThumb) state.ribbons.greenThumb = true;
-  if (state.harvestedTotal >= 12) state.ribbons.bountiful = true;
-  if (state.pumpkinsTotal >= 3) state.ribbons.goldenPumpkin = true;
-  return true;
-}
-
-export function clearWeed(state, i) {
-  const bed = state.beds[i];
-  if (!bed.weed) return false;
-  bed.weed = false;
-  bed.weedT = 0;
-  return true;
-}
-
-export function clearWithered(state, i) {
-  const bed = state.beds[i];
-  if (!bed.withered) return false;
-  bed.withered = false;
-  return true;
-}
-
-export function refillCan(state) {
-  if (state.player.water >= CAN_CAPACITY) return false;
-  state.player.water = CAN_CAPACITY;
-  return true;
-}
-
-// --- Movement ---
-
-export function updatePlayer(state, input, dt) {
+export function movePlayer(state, dt, mx, my) {
   const p = state.player;
-  let dx = 0;
-  let dy = 0;
-  if (input.up) dy -= 1;
-  if (input.down) dy += 1;
-  if (input.left) dx -= 1;
-  if (input.right) dx += 1;
-  if (dx !== 0 || dy !== 0) {
-    p.moveTarget = null;
-    const len = Math.hypot(dx, dy);
-    p.x += (dx / len) * PLAYER_SPEED * dt;
-    p.y += (dy / len) * PLAYER_SPEED * dt;
-  } else if (p.moveTarget) {
-    const tx = p.moveTarget.x - p.x;
-    const ty = p.moveTarget.y - p.y;
-    const dist = Math.hypot(tx, ty);
-    if (dist < 6) p.moveTarget = null;
-    else {
-      const step = Math.min(dist, PLAYER_SPEED * dt);
-      p.x += (tx / dist) * step;
-      p.y += (ty / dist) * step;
+  if (p.moveTarget) {
+    const dx = p.moveTarget.x - p.x;
+    const dy = p.moveTarget.y - p.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 6) {
+      p.moveTarget = null;
+    } else {
+      const step = Math.min(d, PLAYER_SPEED * dt);
+      p.x += (dx / d) * step;
+      p.y += (dy / d) * step;
     }
+  } else if (mx !== 0 || my !== 0) {
+    const len = Math.hypot(mx, my) || 1;
+    p.x += (mx / len) * PLAYER_SPEED * dt;
+    p.y += (my / len) * PLAYER_SPEED * dt;
   }
-  p.x = Math.max(40, Math.min(1240, p.x));
-  p.y = Math.max(140, Math.min(560, p.y));
+  p.x = Math.max(36, Math.min(CANVAS_W - 36, p.x));
+  p.y = Math.max(150, Math.min(585, p.y));
 }
 
-function distTo(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
-}
-
-function nearestBed(state) {
+// One tick of player intent: move, then at most one tend action.
+export function applyInput(state, dt, input) {
+  movePlayer(state, dt, input.mx || 0, input.my || 0);
+  if (!input.tend) return;
   const p = state.player;
-  let best = -1;
-  let bestD = Infinity;
-  state.beds.forEach((bed, i) => {
-    const d = distTo(p.x, p.y, BED_RECTS[i].cx, BED_RECTS[i].cy);
-    if (d < bestD) { bestD = d; best = i; }
-  });
-  return bestD <= TEND_RANGE ? best : -1;
+  if (nearPoint(state, { x: WELL.x + WELL.w / 2, y: WELL.y + WELL.h / 2 }, 90)) {
+    // Only consume the tend when the refill actually did something: the
+    // well's radius overlaps the stall's, and an unconditional return here
+    // swallowed every stall visit (water + spray full = "nothing" refilled,
+    // but the sell never ran).
+    if (refillAtWell(state) !== 'nothing') return;
+  }
+  if (nearPoint(state, { x: STALL.x + STALL.w / 2, y: STALL.y + STALL.h / 2 }, 120)) {
+    if (sellStock(state) === 'nothing') {
+      state.toast = 'Nothing to sell — harvest ripe crops first.';
+      state.toastT = 1.5;
+    }
+    return;
+  }
+  const bedIndex = nearestBed(state, p.x, p.y, TEND_REACH);
+  if (bedIndex >= 0) tendBed(state, bedIndex);
 }
 
-// --- The human action: E on whatever is nearest. Returns feedback for the HUD. ---
+export function bedTargetFor(state, x, y) {
+  return nearestBed(state, x, y, 110);
+}
 
-export function tend(state) {
-  const p = state.player;
-  // The market stall sells everything at once.
-  if (distTo(p.x, p.y, STALL_RECT.cx, STALL_RECT.cy) <= 130 && unsoldCount(state.inv) > 0) {
-    const gained = sellAll(state);
-    return { ok: true, kind: 'sell', msg: `Sold the harvest: +${gained} gold.`, x: p.x, y: p.y - 30 };
-  }
-  // The well refills the can, free.
-  if (distTo(p.x, p.y, WELL_RECT.cx, WELL_RECT.cy) <= 110 && p.tool === 'can') {
-    if (refillCan(state)) return { ok: true, kind: 'water', msg: 'Can refilled.', x: p.x, y: p.y - 30 };
-    return { ok: false, kind: 'info', msg: 'Can is already full.', x: p.x, y: p.y - 30 };
-  }
-  const i = nearestBed(state);
-  if (i < 0) return { ok: false, kind: 'info', msg: 'Walk to a bed to tend it.', x: p.x, y: p.y - 30 };
-  const bed = state.beds[i];
-  const at = { x: BED_RECTS[i].cx, y: BED_RECTS[i].y - 8 };
-  if (isRipe(bed)) {
-    harvestBed(state, i);
-    return { ok: true, kind: 'harvest', msg: `+1 ${CROPS[bed.crop || 'tomato'].name}`, x: at.x, y: at.y };
-  }
-  if (bed.weed) {
-    if (p.tool !== 'hoe') return { ok: false, kind: 'info', msg: 'Switch to the hoe (2) to clear the weed.', x: at.x, y: at.y };
-    clearWeed(state, i);
-    return { ok: true, kind: 'hoe', msg: 'Weed cleared.', x: at.x, y: at.y };
-  }
-  if (bed.withered) {
-    if (p.tool !== 'hoe') return { ok: false, kind: 'info', msg: 'Switch to the hoe (2) to clear the dead crop.', x: at.x, y: at.y };
-    clearWithered(state, i);
-    return { ok: true, kind: 'hoe', msg: 'Dead crop cleared.', x: at.x, y: at.y };
-  }
-  if (!bed.tilled) {
-    if (p.tool !== 'hoe') return { ok: false, kind: 'info', msg: 'Switch to the hoe (2) to till this bed.', x: at.x, y: at.y };
-    tillBed(state, i);
-    return { ok: true, kind: 'hoe', msg: 'Bed tilled.', x: at.x, y: at.y };
-  }
-  if (!bed.crop) {
-    if (!['tomato', 'carrot', 'pumpkin'].includes(p.tool)) {
-      return { ok: false, kind: 'info', msg: 'Select a seed (3/4/5) to plant.', x: at.x, y: at.y };
-    }
-    if (state.inv.seeds[p.tool] <= 0) {
-      return { ok: false, kind: 'info', msg: `No ${CROPS[p.tool].name.toLowerCase()} seeds left.`, x: at.x, y: at.y };
-    }
-    plantBed(state, i, p.tool);
-    return { ok: true, kind: 'plant', msg: `${CROPS[p.tool].name} planted.`, x: at.x, y: at.y };
-  }
-  // A growing crop: water it.
-  if (p.tool !== 'can') return { ok: false, kind: 'info', msg: 'Switch to the can (1) to water.', x: at.x, y: at.y };
-  if (p.water <= 0) return { ok: false, kind: 'info', msg: 'Can is empty — refill at the well.', x: at.x, y: at.y };
-  if (bed.wet >= 0.99) return { ok: false, kind: 'info', msg: 'Already wet.', x: at.x, y: at.y };
-  waterBed(state, i);
-  return { ok: true, kind: 'water', msg: 'Watered.', x: at.x, y: at.y };
+export function selectTool(state, tool) {
+  state.player.tool = tool;
+}
+
+export function cycleCrop(state, dir) {
+  const order = CROP_KEYS;
+  const i = order.indexOf(state.player.cropSel);
+  const next = (i + dir + order.length) % order.length;
+  state.player.cropSel = order[next];
+}
+
+export function wellCenter() {
+  return { x: WELL.x + WELL.w / 2, y: WELL.y + WELL.h / 2 };
+}
+
+export function stallCenter() {
+  return { x: STALL.x + STALL.w / 2, y: STALL.y + STALL.h / 2 };
+}
+
+export function bedCenterOf(index) {
+  return bedCenter(index);
 }

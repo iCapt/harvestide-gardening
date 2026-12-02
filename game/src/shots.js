@@ -1,44 +1,115 @@
-// HARVESTIDE — guided capture of the 4 shots. One job: stage real game states
-// from ONE run ledger (seed 20261202, the same autopilot run) so the numbers in
-// every shot reconcile: choice → cover → end screen.
-//   choice: Autumn starts (t=120) — the season-change choice, gold 48, 10/12.
-//   cover:  Autumn +35s (t=155) — second pumpkin wave and first tomato wave
-//           ripen together: 1 ripe pumpkin + 1 ripe tomato, 13/12, 62 gold.
-//   menu:   Spring +26s (t=26) — mid-harvest morning, ribbons 2/6.
-//   end:    Winter ends (t=240) — the year in review, grade S.
-import { newRun, startRun } from './world.js';
-import { runAutopilot } from './autopilot.js';
-import { SEED_DEFAULT } from './config.js';
+// HARVESTIDE v2 — the four screenshot scenes. Each one plays the real rules
+// forward from a fresh world with the autopilot, so every frame is what the
+// game really looks like and the same seed always gives the same frame.
+// All four shots come from ONE run ledger (seed 20261202, one autopilot run):
+// the menu is the run's Spring morning, the choice is its Autumn opening,
+// the cover is its late-Autumn garden, the end screen is its final review.
 
-export const COVER_TIME = 155;
-export const MENU_TIME = 26;
-export const CHOICE_TIME = 120;
-export const END_TIME = 240;
+import { SEED, STEP, SEASON_SECONDS } from './config.js';
+import { createWorld, stepWorld } from './world.js';
+import { applyInput } from './player.js';
+import { makeAutopilot } from './autopilot.js';
 
-export function stageShot(name, seed = SEED_DEFAULT) {
-  const state = newRun(seed);
-  startRun(state);
-  if (name === 'cover') {
-    runAutopilot(state, COVER_TIME);
-    state.frozen = true;
-    return { state, label: 'cover' };
+// Run the autopilot forward until `until(state)` is true (or the cap hits).
+function runTo(state, pilot, until, maxSeconds) {
+  const maxTicks = Math.ceil(maxSeconds / STEP);
+  let n = 0;
+  while (n < maxTicks && !until(state)) {
+    const it = pilot.intent(state);
+    stepWorld(state, STEP, { apply: (s, dt) => applyInput(s, dt, it) });
+    n += 1;
   }
+  return n;
+}
+
+// Stage one named shot and return the screen to draw + the ledger numbers
+// the shot must show (used by the number-ledger check).
+export function stageShot(name) {
+  const state = createWorld(SEED);
+  const pilot = makeAutopilot();
   if (name === 'menu') {
-    runAutopilot(state, MENU_TIME);
-    state.phase = 'menu';
-    state.frozen = true;
-    return { state, label: 'menu' };
+    // Spring morning, a few seconds in: beds planted, menu over the garden.
+    state.phase = 'play';
+    runTo(state, pilot, (s) => s.time >= 6, 30);
+    return { state, screen: 'menu', ledger: menuLedger(state) };
   }
   if (name === 'choice') {
-    runAutopilot(state, CHOICE_TIME - 0.1, { autoChoose: true });
-    runAutopilot(state, CHOICE_TIME + 1, { autoChoose: false });
-    state.frozen = true;
-    return { state, label: 'choice' };
+    // The Autumn opening: the choice screen, with the gold + harvest the
+    // run actually holds at that moment.
+    state.phase = 'play';
+    runTo(state, pilot, (s) => s.phase === 'choice', 200);
+    return { state, screen: 'choice', ledger: choiceLedger(state) };
   }
-  if (name === 'end') {
-    runAutopilot(state, END_TIME + 1);
-    state.frozen = true;
-    return { state, label: 'end' };
+  if (name === 'cover') {
+    // Spring, 35 s in: the garden at its most colourful — 9 crop colours on
+    // the beds, a pest sprite on one bed (the pest system is otherwise
+    // invisible in the shots), HARVESTED 10/12. Summer shows the win state
+    // but a sparse garden (crops just planted); the win is proven by shots
+    // 3-4 instead (choice: 34/12 + 261g; end: grade S, 43/12, 332g).
+    state.phase = 'play';
+    runTo(state, pilot, (s) => s.seasonIndex === 0 && s.seasonTime >= 35, 200);
+    return { state, screen: 'play', ledger: coverLedger(state) };
   }
-  return { state, label: name };
+  // end: the full win run, then the review screen.
+  state.phase = 'play';
+  runTo(state, pilot, (s) => s.phase === 'end', 280);
+  return { state, screen: 'end', ledger: endLedger(state) };
 }
+
+function menuLedger(state) {
+  return {
+    shot: 2,
+    season: 'SPRING',
+    tilled: state.beds.filter((b) => b.tilled).length,
+    planted: state.beds.filter((b) => b.crop).length,
+    gold: state.inv.gold,
+    harvested: state.inv.harvestedTotal,
+  };
+}
+
+function choiceLedger(state) {
+  return {
+    shot: 3,
+    gold: state.choiceGoldAtOpen,
+    harvested: state.choiceHarvestAtOpen,
+    packs: ['BEAN -5g', 'CORN -6g', 'STRAWBERRY -10g'],
+  };
+}
+
+function coverLedger(state) {
+  const crops = new Set();
+  for (const bed of state.beds) if (bed.crop) crops.add(bed.crop.key);
+  return {
+    shot: 1,
+    season: 'SPRING',
+    seasonTimeLeft: SEASON_SECONDS - state.seasonTime,
+    harvested: state.inv.harvestedTotal,
+    gold: state.inv.gold,
+    cropColours: crops.size,
+    pests: state.beds.filter((b) => b.pest).length,
+    withered: state.inv.withered,
+  };
+}
+
+function endLedger(state) {
+  const s = state.endStats || {};
+  return {
+    shot: 4,
+    result: s.result,
+    grade: s.grade,
+    harvested: s.harvested,
+    gold: s.gold,
+    springFairBonus: s.springFairBonus,
+    harvestFestivalBonus: s.harvestFestivalBonus,
+    ribbons: s.ribbonsEarned,
+    seed: state.seed,
+  };
+}
+
+// The four shots in order, with the query each one answers.
+export const SHOTS = [
+  { name: '1-cover.jpg', shot: 'cover' },
+  { name: '2-menu.jpg', shot: 'menu' },
+  { name: '3-choice.jpg', shot: 'choice' },
+  { name: '4-end.jpg', shot: 'end' },
+];

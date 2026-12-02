@@ -1,37 +1,59 @@
-// HARVESTIDE — keyboard + mouse. One job: turn browser events into a small
-// input object the main loop reads. No game logic here.
-export function createInput(canvas) {
-  const input = {
-    held: new Set(),
-    pressed: [],
-    click: null,
+// HARVESTIDE v2 — keyboard + mouse input. Tracks held keys, click-to-walk
+// targets and the tend pulse. No game logic here: this only reports intent.
+
+export function makeInput() {
+  return {
+    keys: new Set(),
+    mx: 0,
+    my: 0,
+    tend: false, // set true on the keydown/click frame, consumed by the loop
+    clickX: 0,
+    clickY: 0,
+    clicked: false,
   };
-  const GAME_W = 1280;
-  const GAME_H = 800;
-
-  window.addEventListener('keydown', (e) => {
-    if (['Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
-    if (!e.repeat) input.pressed.push(e.code);
-    input.held.add(e.code);
-  });
-  window.addEventListener('keyup', (e) => input.held.delete(e.code));
-  canvas.addEventListener('mousedown', (e) => {
-    const r = canvas.getBoundingClientRect();
-    const x = ((e.clientX - r.left) / r.width) * GAME_W;
-    const y = ((e.clientY - r.top) / r.height) * GAME_H;
-    input.click = { x, y };
-  });
-  return input;
 }
 
-export function consumePressed(input) {
-  const out = input.pressed;
-  input.pressed = [];
-  return out;
+const KEYMAP = {
+  KeyW: 'up', ArrowUp: 'up',
+  KeyS: 'down', ArrowDown: 'down',
+  KeyA: 'left', ArrowLeft: 'left',
+  KeyD: 'right', ArrowRight: 'right',
+};
+
+export function onKeyDown(input, code) {
+  const dir = KEYMAP[code];
+  if (dir) {
+    input.keys.add(dir);
+    return { type: 'move' };
+  }
+  if (code === 'KeyE' || code === 'Enter') return { type: 'tend' };
+  if (code === 'Digit1') return { type: 'tool', tool: 'can' };
+  if (code === 'Digit2') return { type: 'tool', tool: 'hoe' };
+  if (code === 'Digit3') return { type: 'tool', tool: 'spray' };
+  if (code === 'Digit4') return { type: 'crop', crop: 'tomato' };
+  if (code === 'Digit5') return { type: 'crop', crop: 'bean' };
+  if (code === 'Digit6') return { type: 'crop', crop: 'corn' };
+  if (code === 'Digit7') return { type: 'crop', crop: 'carrot' };
+  if (code === 'Digit8') return { type: 'crop', crop: 'strawberry' };
+  if (code === 'Digit9') return { type: 'crop', crop: 'pumpkin' };
+  if (code === 'KeyQ') return { type: 'cycleCrop', dir: 1 };
+  if (code === 'Tab') return { type: 'tab' };
+  if (code === 'KeyP') return { type: 'pause' };
+  if (code === 'KeyM') return { type: 'mute' };
+  return { type: 'none' };
 }
 
-export function consumeClick(input) {
-  const c = input.click;
-  input.click = null;
-  return c;
+export function onKeyUp(input, code) {
+  const dir = KEYMAP[code];
+  if (dir) input.keys.delete(dir);
+}
+
+export function moveVector(input) {
+  let mx = 0;
+  let my = 0;
+  if (input.keys.has('left')) mx -= 1;
+  if (input.keys.has('right')) mx += 1;
+  if (input.keys.has('up')) my -= 1;
+  if (input.keys.has('down')) my += 1;
+  return { mx, my };
 }

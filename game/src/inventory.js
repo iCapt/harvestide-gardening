@@ -1,49 +1,55 @@
-// HARVESTIDE — seeds, harvest and gold. One job: the inventory economy.
-// Every gold movement in the game goes through here (sell / buy pack).
-import { CROPS, PACKS, START_GOLD, START_SEEDS } from './config.js';
-import { sellValue } from './crops.js';
+// HARVESTIDE v2 — seeds, harvest stock, gold and spray charges.
+// One small ledger: everything the HUD and the end screen print comes from here.
 
-export function freshInventory() {
+import { GOLD_START, SPRAY_MAX, CAN_MAX } from './config.js';
+import { SEEDS_START, CROP_KEYS } from './crops.js';
+
+export function makeInventory() {
+  const seeds = {};
+  for (const key of CROP_KEYS) seeds[key] = SEEDS_START[key];
+  const harvestedByCrop = {};
+  for (const key of CROP_KEYS) harvestedByCrop[key] = 0;
   return {
-    seeds: { ...START_SEEDS },
-    harvest: { tomato: 0, carrot: 0, pumpkin: 0 },
-    gold: START_GOLD,
+    gold: GOLD_START,
+    water: CAN_MAX,
+    spray: SPRAY_MAX,
+    seeds,
+    harvestedByCrop,
+    harvestedTotal: 0,
+    harvestedBySeason: [0, 0, 0, 0],
+    soldTotal: 0,
+    withered: 0,
+    witheredBySeason: [0, 0, 0, 0],
   };
 }
 
-export function unsoldCount(inv) {
-  return inv.harvest.tomato + inv.harvest.carrot + inv.harvest.pumpkin;
+export function seedsOf(inv, cropKey) {
+  return inv.seeds[cropKey] || 0;
 }
 
-// Sell everything at the stall. Returns the gold gained (0 when nothing to sell).
-export function sellAll(state) {
-  const inv = state.inv;
-  let gained = 0;
-  for (const id of Object.keys(inv.harvest)) {
-    const n = inv.harvest[id];
-    if (n > 0) {
-      gained += n * sellValue(id, state.season);
-      inv.harvest[id] = 0;
-    }
-  }
-  inv.gold += gained;
-  return gained;
-}
-
-// Buy a season-change seed pack. False when the gold is not there (no partial buy).
-export function buyPack(state, packId) {
-  const pack = PACKS.find((p) => p.id === packId);
-  if (!pack) return false;
-  if (state.inv.gold < pack.cost) return false;
-  state.inv.gold -= pack.cost;
-  for (const id of Object.keys(pack.seeds)) state.inv.seeds[id] += pack.seeds[id];
+export function spendSeed(inv, cropKey) {
+  if ((inv.seeds[cropKey] || 0) <= 0) return false;
+  inv.seeds[cropKey] -= 1;
   return true;
 }
 
-export function packById(packId) {
-  return PACKS.find((p) => p.id === packId) || null;
+export function addSeeds(inv, cropKey, n) {
+  inv.seeds[cropKey] = (inv.seeds[cropKey] || 0) + n;
 }
 
-export function cropName(id) {
-  return CROPS[id].name;
+export function recordHarvest(inv, cropKey, seasonIndex) {
+  inv.harvestedByCrop[cropKey] = (inv.harvestedByCrop[cropKey] || 0) + 1;
+  inv.harvestedTotal += 1;
+  inv.harvestedBySeason[seasonIndex] += 1;
+}
+
+export function recordWithered(inv, seasonIndex) {
+  inv.withered += 1;
+  inv.witheredBySeason[seasonIndex] += 1;
+}
+
+export function distinctCropsHarvested(inv) {
+  let n = 0;
+  for (const key of CROP_KEYS) if ((inv.harvestedByCrop[key] || 0) > 0) n += 1;
+  return n;
 }

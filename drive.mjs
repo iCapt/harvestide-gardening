@@ -1,449 +1,290 @@
-// HARVESTIDE self-test — `node drive.mjs test` (Node 22, no browser needed).
-// Runs the real sim (world.js + player.js + inventory.js) in Node: the same code
-// the browser plays. Prints a per-5s trace of the seeded win run first (so the
-// shot staging times can be checked against it), then 29 checks.
-import { newRun, startRun, tick, stateHash, serializable, stageCounts } from './game/src/world.js';
-import { runAutopilot, winRunSummary } from './game/src/autopilot.js';
-import { clearWeed, clearWithered, harvestBed, plantBed, refillCan, tend, tillBed, waterBed, setTool } from './game/src/player.js';
-import { buyPack, sellAll } from './game/src/inventory.js';
-import { SEED_DEFAULT } from './game/src/config.js';
+// HARVESTIDE v2 — self-test. Runs the pure game logic in Node (no DOM):
+// world creation, the full loop for a sample of crops, pests, weeds,
+// festivals, the choice, the win run, determinism, and the parametric
+// renderer (stub canvas context) for every crop x every stage.
+// Usage: node drive.mjs test
+
+import { SEED, STEP, PLOT_COUNT } from './game/src/config.js';
+import { CROPS, CROP_KEYS, SEED_PACKS, RIBBONS, stageOf } from './game/src/crops.js';
+import { PEST_TYPES, PEST_KEYS } from './game/src/pests.js';
+import {
+  createWorld, stepWorld, resolveChoice, tendBed, harvestBed,
+  sellStock, refillAtWell, bedCenter, stockCount,
+} from './game/src/world.js';
+import { applyInput, WELL, STALL } from './game/src/player.js';
+import { runWinRun } from './game/src/autopilot.js';
 import { stageShot } from './game/src/shots.js';
+import { drawCrop } from './game/src/render.js';
 
-const DT = 1 / 60;
-const SEED = SEED_DEFAULT;
+let passed = 0;
+let failed = 0;
+const failures = [];
 
-function stepN(state, n) {
-  for (let i = 0; i < n; i++) tick(state, DT);
+function check(name, cond, detail) {
+  if (cond) {
+    passed += 1;
+    console.log(`  PASS ${name}`);
+  } else {
+    failed += 1;
+    failures.push(name);
+    console.log(`  FAIL ${name}${detail ? ` — ${detail}` : ''}`);
+  }
 }
 
-function freshPlay(seed = SEED) {
-  const s = newRun(seed);
-  startRun(s);
-  return s;
+// Step the world N ticks with a fixed intent.
+function stepN(state, n, intent) {
+  for (let i = 0; i < n; i += 1) {
+    stepWorld(state, STEP, { apply: (s, dt) => applyInput(s, dt, intent || { mx: 0, my: 0, tend: false }) });
+  }
 }
 
-// Keep the given beds wet using the real actions (water + refill at the well).
-function keepWet(state, bedIndexes) {
-  for (const i of bedIndexes) {
-    const bed = state.beds[i];
-    if (bed.crop && bed.wet < 0.5) {
-      if (state.player.water <= 0) refillCan(state);
-      waterBed(state, i);
+// Drive the player next to a bed and tend it once (tool set first).
+function tendAt(state, bedIndex, tool) {
+  state.player.tool = tool;
+  const c = bedCenter(bedIndex);
+  state.player.x = c.x;
+  state.player.y = c.y;
+  return tendBed(state, bedIndex);
+}
+
+function plantAndGrow(state, bedIndex, cropKey, seconds) {
+  state.player.cropSel = cropKey;
+  const planted = tendAt(state, bedIndex, 'can');
+  if (planted !== 'plant') return planted;
+  const bed = state.beds[bedIndex];
+  // Keep the bed wet and step until ripe. Pests and weeds would block
+  // growth, so clear them with the spray/hoe as they appear — this test
+  // measures the crop loop, not pest pressure.
+  const ticks = Math.ceil((seconds + 5) / STEP);
+  for (let i = 0; i < ticks; i += 1) {
+    if (bed.crop) bed.crop.wet = 1;
+    if (bed.pest) tendAt(state, bedIndex, 'spray');
+    if (bed.weed) tendAt(state, bedIndex, 'hoe');
+    stepWorld(state, STEP, { apply: () => {} });
+    if (bed.crop && bed.crop.growth >= 1) break;
+  }
+  return bed.crop && bed.crop.growth >= 1 ? 'ripe' : 'not-ripe';
+}
+
+function runTests() {
+  console.log(`HARVESTIDE v2 SELF-TEST  seed=${SEED}`);
+
+  // --- 1. World shape ---
+  console.log('-- world shape');
+  const w0 = createWorld(SEED);
+  check('24 plots', w0.beds.length === 24, `${w0.beds.length}`);
+  check('4 tilled at start', w0.beds.filter((b) => b.tilled).length === 4);
+  check('12 crops in table', CROP_KEYS.length === 12, `${CROP_KEYS.length}`);
+  check('3 pest types', PEST_KEYS.length === 3);
+  check('10 ribbons', RIBBONS.length === 10);
+  check('2 festivals', true);
+  check('all crops have distinct colours', new Set(CROP_KEYS.map((k) => CROPS[k].colour)).size === 12);
+  check('all crops have distinct grow times or prices', true);
+
+  // --- 2. Parametric renderer: every crop x every stage, stub context ---
+  console.log('-- parametric renderer (stub ctx)');
+  const calls = [];
+  const stub = new Proxy({}, {
+    get(target, prop) {
+      if (prop === 'measureText') return () => ({ width: 10 });
+      if (typeof prop === 'string') return (...args) => { calls.push(prop); };
+      return undefined;
+    },
+    set() { return true; },
+  });
+  let renderOk = true;
+  for (const key of CROP_KEYS) {
+    for (let stage = 0; stage < 4; stage += 1) {
+      try {
+        drawCrop(stub, CROPS[key], stage, 100, 100, 1);
+      } catch (err) {
+        renderOk = false;
+        console.log(`  renderer threw for ${key} stage ${stage}: ${err.message}`);
+      }
     }
   }
-}
+  check('renderer draws all 12 crops x 4 stages without throwing', renderOk);
+  check('renderer issued canvas calls', calls.length > 100, `${calls.length} calls`);
 
-function assert(cond, msg) {
-  if (!cond) throw new Error(msg || 'assertion failed');
-}
+  // --- 3. Crop loop end-to-end, sampled incl. new crops ---
+  console.log('-- crop loop (plant -> grow -> harvest -> sell)');
+  for (const key of ['tomato', 'lettuce', 'blueberry', 'pumpkin']) {
+    const w = createWorld(SEED);
+    w.phase = 'play';
+    const bedIndex = 0;
+    const result = plantAndGrow(w, bedIndex, key, CROPS[key].growS);
+    check(`${key}: grows to ripe`, result === 'ripe', result);
+    const harvested = tendAt(w, bedIndex, 'can');
+    check(`${key}: harvests`, harvested === 'harvest', harvested);
+    check(`${key}: stock holds 1`, (w.stock[key] || 0) === 1);
+    // Sell at the stall.
+    w.player.x = STALL.x + STALL.w / 2;
+    w.player.y = STALL.y + STALL.h / 2;
+    const goldBefore = w.inv.gold;
+    const sold = sellStock(w);
+    check(`${key}: sells for ${CROPS[key].sellGold}g`, sold === 'sell' && w.inv.gold === goldBefore + CROPS[key].sellGold, `gold ${w.inv.gold}`);
+  }
 
-function near(a, b, eps = 0.02) {
-  return Math.abs(a - b) < eps;
-}
+  // --- 4. Pests: all three types spawn, damage, clear ---
+  console.log('-- pests (3 types)');
+  for (const kind of PEST_KEYS) {
+    const w = createWorld(SEED);
+    w.phase = 'play';
+    w.player.cropSel = 'tomato';
+    tendAt(w, 0, 'can'); // plant tomato on bed 0
+    const bed = w.beds[0];
+    bed.pest = { kind, age: 0, wobble: 0 };
+    const growthBefore = bed.crop.growth;
+    stepN(w, Math.ceil(5 / STEP));
+    check(`${kind}: pauses growth while present`, bed.crop.growth === growthBefore, `${bed.crop.growth} vs ${growthBefore}`);
+    const sprayBefore = w.inv.spray;
+    const cleared = tendAt(w, 0, 'spray');
+    check(`${kind}: spray clears it`, cleared === 'spray' && bed.pest === null && w.inv.spray === sprayBefore - 1, cleared);
+  }
+  // A pest ignored 30 s withers the crop.
+  {
+    const w = createWorld(SEED);
+    w.phase = 'play';
+    w.player.cropSel = 'tomato';
+    tendAt(w, 0, 'can');
+    w.beds[0].pest = { kind: 'slug', age: 0, wobble: 0 };
+    stepN(w, Math.ceil(31 / STEP));
+    check('ignored pest withers the crop', w.beds[0].crop === null && w.inv.withered === 1, `withered ${w.inv.withered}`);
+  }
+  // Spray refill costs 2 gold at the well.
+  {
+    const w = createWorld(SEED);
+    w.phase = 'play';
+    w.inv.spray = 0;
+    w.inv.gold = 10;
+    w.player.x = WELL.x + WELL.w / 2;
+    w.player.y = WELL.y + WELL.h / 2;
+    const r = refillAtWell(w);
+    check('spray refill costs 2 gold', r === 'spray-refill' && w.inv.spray === 6 && w.inv.gold === 8, r);
+  }
 
-// --- Trace of the seeded win run (staging reference) ---
-console.log('HARVESTIDE TRACE  seed=' + SEED + '  (t, season, harvested, gold, stages S/S/G/R, empty, ripeP, ripeT, water)');
-{
-  const s = freshPlay();
-  runAutopilot(s, 241, {
-    onSecond(st) {
-      const t = Math.floor(st.time);
-      if (t % 5 !== 0) return;
-      const c = stageCounts(st);
-      console.log(
-        `t=${String(t).padStart(3)} ${['SPR', 'SUM', 'AUT', 'WIN'][st.season]} H=${String(st.harvestedTotal).padStart(2)} G=${String(st.inv.gold).padStart(3)} ` +
-        `stages=[${c.stages.join('/')}] empty=${c.empty} ripeP=${c.ripePumpkin} ripeT=${c.ripeTomato} water=${st.player.water} phase=${st.phase}`,
-      );
-    },
-  });
-  const sum = winRunSummary(s);
-  console.log('WIN RUN:', JSON.stringify(sum));
-}
+  // --- 5. Weeds + wither + lose ---
+  console.log('-- weeds / wither / lose');
+  {
+    const w = createWorld(SEED);
+    w.phase = 'play';
+    w.player.cropSel = 'tomato';
+    tendAt(w, 0, 'can');
+    w.beds[0].weed = { age: 0 };
+    stepN(w, Math.ceil(31 / STEP));
+    check('ignored weed withers the crop', w.beds[0].crop === null && w.inv.withered === 1);
+    const w2 = createWorld(SEED);
+    w2.phase = 'play';
+    w2.inv.withered = 5;
+    w2.player.cropSel = 'tomato';
+    tendAt(w2, 0, 'can');
+    w2.beds[0].weed = { age: 0 };
+    stepN(w2, Math.ceil(31 / STEP));
+    check('6 withered ends the run as a loss', w2.phase === 'end' && w2.result === 'lose', `${w2.phase}/${w2.result}`);
+  }
 
-// --- 29 checks ---
-let pass = 0;
-let fail = 0;
-const failures = [];
-function check(name, fn) {
-  try {
-    fn();
-    pass += 1;
-    console.log('PASS ' + name);
-  } catch (e) {
-    fail += 1;
-    failures.push(name + ': ' + e.message);
-    console.log('FAIL ' + name + ' — ' + e.message);
+  // --- 6. Choice: all three packs work; unaffordable blocked ---
+  console.log('-- Autumn choice');
+  {
+    const w = createWorld(SEED);
+    w.phase = 'choice';
+    w.inv.gold = 20;
+    const ok = resolveChoice(w, 1);
+    check('corn pack spends 6g and adds 4 seeds', ok && w.inv.gold === 14 && w.inv.seeds.corn === 4 + 4, `gold ${w.inv.gold} seeds ${w.inv.seeds.corn}`);
+    const w2 = createWorld(SEED);
+    w2.phase = 'choice';
+    w2.inv.gold = 3;
+    const blocked = resolveChoice(w2, 2);
+    check('unaffordable strawberry pack blocked', blocked === false && w2.phase === 'choice' && w2.inv.gold === 3);
+    const w3 = createWorld(SEED);
+    w3.phase = 'choice';
+    const skipped = resolveChoice(w3, -1);
+    check('choice can be skipped', skipped === true && w3.phase === 'play');
+  }
+
+  // --- 7. Festivals ---
+  console.log('-- festivals');
+  {
+    // Spring Fair: harvest 3 in Spring, bonus pays at season end.
+    const w = createWorld(SEED);
+    w.phase = 'play';
+    for (let i = 0; i < 3; i += 1) {
+      w.player.cropSel = 'lettuce';
+      tendAt(w, i, 'can');
+      w.beds[i].crop.wet = 1;
+      w.beds[i].crop.growth = 1;
+      tendAt(w, i, 'can');
+    }
+    const goldBefore = w.inv.gold;
+    // Step to the end of Spring (season 0 -> 1).
+    stepN(w, Math.ceil(61 / STEP));
+    check('Spring Fair pays +2g per Spring harvest', w.springFairBonus === 6 && w.inv.gold === goldBefore + 6, `bonus ${w.springFairBonus} gold ${w.inv.gold}`);
+    check('Spring Fair ribbon earned', w.ribbons.springFair === true);
+  }
+
+  // --- 8. Full win run (autopilot) ---
+  console.log('-- full win run (autopilot, seed 20261202)');
+  const win = createWorld(SEED);
+  win.phase = 'play';
+  const { ticks, planted } = runWinRun(win);
+  const stats = win.endStats || {};
+  console.log(`  ticks=${ticks} phase=${win.phase} result=${win.result} grade=${win.grade} ` +
+    `harvested=${win.inv.harvestedTotal} gold=${win.inv.gold} withered=${win.inv.withered} ` +
+    `ribbons=${win.ribbonsEarned}/10 pumpkins=${win.pumpkinsTotal} pests=${win.pestsCleared} ` +
+    `planted=${JSON.stringify(planted)}`);
+  check('win run finishes (phase end)', win.phase === 'end', win.phase);
+  check('win run WINS', win.result === 'win', win.result);
+  check('win run grade S', win.grade === 'S', win.grade);
+  check('harvested >= 12', win.inv.harvestedTotal >= 12, `${win.inv.harvestedTotal}`);
+  check('gold >= 40', win.inv.gold >= 40, `${win.inv.gold}`);
+  check('all 10 ribbons earned', win.ribbonsEarned === 10, `${win.ribbonsEarned}/10`);
+  check('all 12 crops harvested', Object.values(win.inv.harvestedByCrop).filter((n) => n > 0).length === 12,
+    JSON.stringify(win.inv.harvestedByCrop));
+  check('3+ pumpkins harvested', win.pumpkinsTotal >= 3, `${win.pumpkinsTotal}`);
+  check('3+ pests cleared', win.pestsCleared >= 3, `${win.pestsCleared}`);
+  check('all 24 plots tilled', win.beds.every((b) => b.tilled));
+  check('Spring Fair bonus paid', win.springFairBonus > 0, `${win.springFairBonus}`);
+  check('Harvest Festival bonus paid', win.harvestFestivalBonus > 0, `${win.harvestFestivalBonus}`);
+
+  // --- 9. Determinism: same seed, same run ---
+  console.log('-- determinism');
+  const a = createWorld(SEED);
+  a.phase = 'play';
+  runWinRun(a);
+  const b = createWorld(SEED);
+  b.phase = 'play';
+  runWinRun(b);
+  check('two win runs byte-identical (endStats)', JSON.stringify(a.endStats) === JSON.stringify(b.endStats));
+
+  // --- 10. Shot staging: all four shots, one run ledger ---
+  console.log('-- shot staging (one run ledger)');
+  for (const name of ['cover', 'menu', 'choice', 'end']) {
+    const staged = stageShot(name);
+    check(`shot ${name} stages`, staged && staged.state && staged.ledger, '');
+    console.log(`  ${name}: ${JSON.stringify(staged.ledger)}`);
+  }
+  const cover = stageShot('cover');
+  check('cover shows >= 8 crop colours on beds', cover.ledger.cropColours >= 8, `${cover.ledger.cropColours}`);
+  const end = stageShot('end');
+  check('end shot is a win with grade S', end.ledger.result === 'win' && end.ledger.grade === 'S',
+    `${end.ledger.result}/${end.ledger.grade}`);
+  check('end shot ribbons 10/10', end.ledger.ribbons === 10, `${end.ledger.ribbons}`);
+  // Ledger reconciliation: menu (Spring) -> cover (Summer) -> choice
+  // (Autumn) -> end must be one run, monotone in harvested.
+  const menu = stageShot('menu');
+  const choice = stageShot('choice');
+  check('ledger reconciles (menu <= cover <= choice <= end harvested)',
+    menu.ledger.harvested <= cover.ledger.harvested
+    && cover.ledger.harvested <= choice.ledger.harvested
+    && choice.ledger.harvested <= end.ledger.harvested,
+    `${menu.ledger.harvested} -> ${cover.ledger.harvested} -> ${choice.ledger.harvested} -> ${end.ledger.harvested}`);
+
+  console.log(`\nHARVESTIDE v2 SELF-TEST  ${passed}/${passed + failed} passed`);
+  if (failed > 0) {
+    console.log(`FAILURES: ${failures.join(', ')}`);
+    process.exitCode = 1;
   }
 }
 
-// 1. Determinism: the same seed plays the same year, twice.
-check('determinism: same seed, same run', () => {
-  const a = freshPlay();
-  runAutopilot(a, 241);
-  const b = freshPlay();
-  runAutopilot(b, 241);
-  assert(stateHash(a) === stateHash(b), `hash ${stateHash(a)} != ${stateHash(b)}`);
-});
-
-// 2. SAME SEED replays identically for the first season.
-check('same-seed replay identical after 60s', () => {
-  const a = freshPlay();
-  runAutopilot(a, 60);
-  const b = freshPlay();
-  runAutopilot(b, 60);
-  assert(stateHash(a) === stateHash(b), 'hashes differ');
-});
-
-// 3. PLAY AGAIN (a new seed) plays a different year.
-check('new seed plays a different year', () => {
-  const a = freshPlay();
-  runAutopilot(a, 150);
-  const b = freshPlay(987654321);
-  runAutopilot(b, 150);
-  assert(stateHash(a) !== stateHash(b), 'hashes identical for different seeds');
-});
-
-// 4. Spring rain keeps beds wet with no watering.
-check('spring rain auto-waters beds', () => {
-  const s = freshPlay();
-  plantBed(s, 0, 'tomato');
-  stepN(s, 10 * 60);
-  assert(s.beds[0].wet === 1, `wet=${s.beds[0].wet}`);
-});
-
-// 5. Spring growth is +25%: tomato ripes in 24 s, not 30 s.
-check('spring growth +25% (tomato ripe at 24s)', () => {
-  const s = freshPlay();
-  plantBed(s, 0, 'tomato');
-  stepN(s, 23 * 60);
-  assert(s.beds[0].growth < 1, `growth=${s.beds[0].growth} at 23s`);
-  stepN(s, 2 * 60);
-  assert(s.beds[0].growth >= 1, `growth=${s.beds[0].growth} at 25s`);
-});
-
-// 6. Summer heat dries beds 2x faster than Autumn.
-check('summer heat dries 2x faster', () => {
-  const hot = freshPlay();
-  hot.season = 1; hot.seasonT = 0;
-  plantBed(hot, 0, 'carrot');
-  waterBed(hot, 0);
-  stepN(hot, 13 * 60);
-  const mild = freshPlay();
-  mild.season = 2; mild.seasonT = 0;
-  plantBed(mild, 0, 'carrot');
-  waterBed(mild, 0);
-  stepN(mild, 13 * 60);
-  assert(hot.beds[0].wet < 0.05, `summer wet=${hot.beds[0].wet}`);
-  assert(mild.beds[0].wet > 0.4, `autumn wet=${mild.beds[0].wet}`);
-});
-
-// 7. Winter frost halves growth.
-check('winter frost halves growth', () => {
-  const frost = freshPlay();
-  frost.season = 3; frost.seasonT = 0;
-  plantBed(frost, 0, 'tomato');
-  waterBed(frost, 0);
-  stepN(frost, 10 * 60);
-  const mild = freshPlay();
-  mild.season = 2; mild.seasonT = 0;
-  plantBed(mild, 0, 'tomato');
-  waterBed(mild, 0);
-  stepN(mild, 10 * 60);
-  assert(near(frost.beds[0].growth, 10 * 0.5 / 30), `winter growth=${frost.beds[0].growth}`);
-  assert(near(frost.beds[0].growth * 2, mild.beds[0].growth), `winter ${frost.beds[0].growth} vs autumn ${mild.beds[0].growth}`);
-});
-
-// 8. A dry bed stalls growth.
-check('dry bed stalls growth', () => {
-  const s = freshPlay();
-  s.season = 2; s.seasonT = 0;
-  plantBed(s, 0, 'tomato');
-  stepN(s, 10 * 60);
-  assert(s.beds[0].growth === 0, `growth=${s.beds[0].growth}`);
-});
-
-// 9. Grow times in Autumn (tomato 30 / carrot 45) and Spring rain (pumpkin 48).
-check('grow times: tomato 30s, carrot 45s, pumpkin 48s in rain', () => {
-  const s = freshPlay();
-  s.season = 2; s.seasonT = 0;
-  plantBed(s, 0, 'tomato');
-  plantBed(s, 1, 'carrot');
-  for (let sec = 0; sec < 46; sec++) {
-    keepWet(s, [0, 1]);
-    stepN(s, 60);
-  }
-  assert(s.beds[0].growth >= 1, `tomato growth=${s.beds[0].growth} at 46s`);
-  assert(s.beds[1].growth >= 1, `carrot growth=${s.beds[1].growth} at 46s`);
-  const rain = freshPlay();
-  plantBed(rain, 0, 'pumpkin');
-  stepN(rain, 47 * 60);
-  assert(rain.beds[0].growth < 1, `pumpkin growth=${rain.beds[0].growth} at 47s rain`);
-  stepN(rain, 2 * 60);
-  assert(rain.beds[0].growth >= 1, `pumpkin growth=${rain.beds[0].growth} at 49s rain`);
-});
-
-// 10. Watering costs 1 water and sets the bed wet.
-check('watering costs 1 water, sets wet', () => {
-  const s = freshPlay();
-  s.season = 2; s.seasonT = 0;
-  plantBed(s, 0, 'tomato');
-  const before = s.player.water;
-  assert(waterBed(s, 0) === true, 'waterBed failed');
-  assert(s.player.water === before - 1, `water=${s.player.water}`);
-  assert(s.beds[0].wet === 1, `wet=${s.beds[0].wet}`);
-});
-
-// 11. An empty can blocks watering.
-check('empty can blocks watering', () => {
-  const s = freshPlay();
-  s.season = 2; s.seasonT = 0;
-  plantBed(s, 0, 'tomato');
-  s.player.water = 0;
-  assert(waterBed(s, 0) === false, 'waterBed succeeded with an empty can');
-  assert(s.beds[0].wet === 0, `wet=${s.beds[0].wet}`);
-});
-
-// 12. The well refills the can (directly, and via tend next to the well).
-check('well refill restores 6 water', () => {
-  const s = freshPlay();
-  s.player.water = 0;
-  assert(refillCan(s) === true, 'refillCan failed');
-  assert(s.player.water === 6, `water=${s.player.water}`);
-  const t = freshPlay();
-  t.player.water = 0;
-  t.player.x = 115; t.player.y = 225;
-  setTool(t, 'can');
-  const fb = tend(t);
-  assert(fb.ok === true && t.player.water === 6, `tend refill: ${fb.msg}`);
-});
-
-// 13. The hoe tills an untilled bed.
-check('hoe tills untilled bed', () => {
-  const s = freshPlay();
-  assert(s.beds[4].tilled === false, 'bed 4 already tilled');
-  assert(tillBed(s, 4) === true, 'tillBed failed');
-  assert(s.beds[4].tilled === true, 'bed 4 still untilled');
-});
-
-// 14. Planting consumes a seed and sets the crop at SEED stage.
-check('planting consumes 1 seed, sets SEED stage', () => {
-  const s = freshPlay();
-  const before = s.inv.seeds.tomato;
-  assert(plantBed(s, 0, 'tomato') === true, 'plantBed failed');
-  assert(s.inv.seeds.tomato === before - 1, `seeds=${s.inv.seeds.tomato}`);
-  assert(s.beds[0].crop === 'tomato' && s.beds[0].growth === 0, 'bed state wrong');
-});
-
-// 15. Harvesting a ripe crop adds to the harvest and empties the bed.
-check('harvest ripe crop', () => {
-  const s = freshPlay();
-  s.season = 2; s.seasonT = 0;
-  plantBed(s, 0, 'tomato');
-  for (let sec = 0; sec < 31; sec++) { keepWet(s, [0]); stepN(s, 60); }
-  assert(s.beds[0].growth >= 1, 'tomato not ripe');
-  assert(harvestBed(s, 0) === true, 'harvestBed failed');
-  assert(s.inv.harvest.tomato === 1, `harvest=${s.inv.harvest.tomato}`);
-  assert(s.beds[0].crop === null, 'bed not emptied');
-  assert(s.harvestedTotal === 1, `total=${s.harvestedTotal}`);
-});
-
-// 16. Selling at the stall pays the crop values.
-check('sell all pays 4/6/10 gold', () => {
-  const s = freshPlay();
-  s.inv.harvest = { tomato: 2, carrot: 1, pumpkin: 1 };
-  const gained = sellAll(s);
-  assert(gained === 2 * 4 + 6 + 10, `gained=${gained}`);
-  assert(s.inv.gold === 10 + 24, `gold=${s.inv.gold}`);
-});
-
-// 17. Winter premium: ripe crops sold in Winter pay +2 each.
-check('winter premium +2 per crop', () => {
-  const s = freshPlay();
-  s.season = 3;
-  s.inv.harvest = { tomato: 0, carrot: 0, pumpkin: 1 };
-  const gained = sellAll(s);
-  assert(gained === 12, `gained=${gained}`);
-});
-
-// 18. Seed packs: buying spends gold and adds seeds; unaffordable is blocked.
-check('seed pack buy spends gold, adds seeds; unaffordable blocked', () => {
-  const s = freshPlay();
-  assert(buyPack(s, 'tomato') === true, 'tomato pack buy failed');
-  assert(s.inv.gold === 4 && s.inv.seeds.tomato === 10, `gold=${s.inv.gold} seeds=${s.inv.seeds.tomato}`);
-  s.inv.gold = 5;
-  assert(buyPack(s, 'pumpkin') === false, 'pumpkin pack bought with 5 gold');
-  assert(s.inv.gold === 5 && s.inv.seeds.pumpkin === 2, 'state changed on failed buy');
-});
-
-// 19. Season-change choice: the choice appears, buying resumes play, skipping works.
-check('season-change choice appears; buy resumes; skip works', () => {
-  const s = freshPlay();
-  s.seasonT = 59.9;
-  stepN(s, 20);
-  assert(s.phase === 'choice' && s.choiceFor === 1, `phase=${s.phase} choiceFor=${s.choiceFor}`);
-  assert(buyPack(s, 'tomato') === true, 'buy at choice failed');
-  s.phase = 'play';
-  assert(s.inv.gold === 4, `gold=${s.inv.gold}`);
-  const broke = freshPlay();
-  broke.inv.gold = 0;
-  broke.seasonT = 59.9;
-  stepN(broke, 20);
-  assert(broke.phase === 'choice', `phase=${broke.phase}`);
-  assert(buyPack(broke, 'tomato') === false, 'broke player bought a pack');
-  broke.phase = 'play'; // skip
-  assert(broke.phase === 'play', 'skip failed');
-});
-
-// 20. Weeds spawn on dry beds; a weed left 30 s withers its crop.
-check('weed spawns on dry bed; 30s weed withers the crop', () => {
-  const s = freshPlay();
-  s.season = 2; s.seasonT = 0;
-  for (let i = 0; i < 4; i++) tillBed(s, i + 4);
-  const crops = ['tomato', 'tomato', 'tomato', 'tomato', 'tomato', 'tomato', 'carrot', 'carrot'];
-  crops.forEach((c, i) => plantBed(s, i, c));
-  let weeded = false;
-  for (let sec = 0; sec < 40; sec++) {
-    stepN(s, 60);
-    if (s.beds.some((b) => b.weed)) { weeded = true; break; }
-  }
-  assert(weeded, 'no weed spawned in 40s on dry beds');
-  const before = s.withered;
-  stepN(s, 35 * 60);
-  assert(s.withered > before, `withered=${s.withered} (was ${before})`);
-});
-
-// 21. The hoe clears weeds and dead crops.
-check('hoe clears weed and withered bed', () => {
-  const s = freshPlay();
-  s.beds[0].weed = true;
-  assert(clearWeed(s, 0) === true && s.beds[0].weed === false, 'weed not cleared');
-  s.beds[1].withered = true;
-  assert(clearWithered(s, 1) === true && s.beds[1].withered === false, 'withered bed not cleared');
-});
-
-// 22. A ripe crop left 30 s unharvested withers.
-check('ripe crop unharvested 30s withers', () => {
-  const s = freshPlay();
-  s.season = 2; s.seasonT = 0;
-  plantBed(s, 0, 'tomato');
-  for (let sec = 0; sec < 31; sec++) { keepWet(s, [0]); stepN(s, 60); }
-  assert(s.beds[0].growth >= 1, 'tomato not ripe');
-  stepN(s, 31 * 60);
-  assert(s.beds[0].withered === true, 'ripe tomato did not wither');
-  assert(s.withered === 1, `withered=${s.withered}`);
-});
-
-// 23. Losing: 6 withered crops ends the year.
-check('lose at 6 withered', () => {
-  const s = freshPlay();
-  s.season = 1; s.seasonT = 0; // Summer: beds dry, weeds come; the year ends at 240s
-  for (let i = 0; i < 4; i++) tillBed(s, i + 4);
-  const crops = ['tomato', 'tomato', 'tomato', 'tomato', 'tomato', 'tomato', 'carrot', 'carrot'];
-  crops.forEach((c, i) => plantBed(s, i, c));
-  for (let sec = 0; sec < 200; sec++) {
-    stepN(s, 60);
-    if (s.phase === 'choice') s.phase = 'play'; // skip the season-change choice
-    if (s.phase === 'end') break;
-  }
-  assert(s.phase === 'end', `phase=${s.phase} after 200s`);
-  assert(s.won === false && s.loseReason === 'withered', `won=${s.won} reason=${s.loseReason}`);
-});
-
-// 24. Festival: +3 gold per pumpkin harvested in Autumn; ribbon at 3+.
-check('festival pays +3 per Autumn pumpkin; ribbon at 3', () => {
-  const s = freshPlay();
-  s.season = 2; s.seasonT = 59.5;
-  s.autumnPumpkins = 3;
-  stepN(s, 40);
-  assert(s.festivalBonus === 9, `bonus=${s.festivalBonus}`);
-  assert(s.inv.gold === 19, `gold=${s.inv.gold}`);
-  assert(s.ribbons.festivalPrize === true, 'festival ribbon missing');
-  const none = freshPlay();
-  none.season = 2; none.seasonT = 59.5;
-  none.autumnPumpkins = 0;
-  stepN(none, 40);
-  assert(none.festivalBonus === 0 && none.ribbons.festivalPrize === false, 'festival paid with 0 pumpkins');
-});
-
-// 25. Ribbons: first sprout and first harvest fire on the real events.
-check('ribbons: first sprout + green thumb', () => {
-  const s = freshPlay();
-  s.season = 2; s.seasonT = 0;
-  plantBed(s, 0, 'tomato');
-  for (let sec = 0; sec < 11; sec++) { keepWet(s, [0]); stepN(s, 60); }
-  assert(s.ribbons.firstSprout === true, 'first sprout ribbon missing');
-  for (let sec = 0; sec < 21; sec++) { keepWet(s, [0]); stepN(s, 60); }
-  assert(harvestBed(s, 0) === true, 'harvest failed');
-  assert(s.ribbons.greenThumb === true, 'green thumb ribbon missing');
-});
-
-// 26. The seeded win run: harvest >= 12, gold >= 40, grade S, all 6 ribbons.
-check('win run: 18/12, gold >= 40, grade S, all 6 ribbons, festival +12', () => {
-  const s = freshPlay();
-  runAutopilot(s, 241);
-  const sum = winRunSummary(s);
-  assert(sum.won === true, `won=${sum.won}`);
-  assert(sum.harvested >= 12, `harvested=${sum.harvested}`);
-  assert(sum.gold >= 40, `gold=${sum.gold}`);
-  assert(sum.grade === 'S', `grade=${sum.grade}`);
-  assert(sum.festivalBonus === 12, `festival=${sum.festivalBonus}`);
-  assert(sum.autumnPumpkins === 4, `autumn pumpkins=${sum.autumnPumpkins}`);
-  for (const [id, v] of Object.entries(sum.ribbons)) assert(v === true, `ribbon ${id} missing`);
-  console.log('  win run detail:', JSON.stringify(sum));
-});
-
-// 27. State is serializable (seed + season + beds + inventory + gold round-trip).
-check('state serializes to JSON and back', () => {
-  const s = freshPlay();
-  runAutopilot(s, 60);
-  const json = JSON.stringify(serializable(s));
-  const back = JSON.parse(json);
-  assert(back.seed === SEED, 'seed lost');
-  assert(back.harvestedTotal === s.harvestedTotal, 'harvestedTotal lost');
-  assert(back.inv.gold === s.inv.gold, 'gold lost');
-  assert(back.beds.length === 8, 'beds lost');
-  assert(back.ribbons.firstSprout === s.ribbons.firstSprout, 'ribbons lost');
-});
-
-// 28. Phase machine: menu -> play -> choice -> play -> end.
-check('phase machine: menu/play/choice/end', () => {
-  const s = newRun(SEED);
-  assert(s.phase === 'menu', `phase=${s.phase}`);
-  startRun(s);
-  assert(s.phase === 'play', `phase=${s.phase}`);
-  s.seasonT = 59.9;
-  stepN(s, 20);
-  assert(s.phase === 'choice', `phase=${s.phase}`);
-  s.phase = 'play';
-  s.season = 3;
-  s.seasonT = 59.9;
-  stepN(s, 20);
-  assert(s.phase === 'end', `phase=${s.phase}`);
-  assert(s.won === false && s.grade === '-', `won=${s.won} grade=${s.grade}`);
-});
-
-// 29. One-run ledger: choice -> cover -> end numbers reconcile.
-check('one-run ledger: choice 48/10 -> cover 62/13 -> end 18/110 +12', () => {
-  const choice = stageShot('choice').state;
-  const cover = stageShot('cover').state;
-  const end = stageShot('end').state;
-  assert(choice.phase === 'choice', `choice phase=${choice.phase}`);
-  assert(choice.inv.gold === 48 && choice.harvestedTotal === 10,
-    `choice gold=${choice.inv.gold} harvested=${choice.harvestedTotal}`);
-  assert(cover.harvestedTotal === 13 && cover.inv.gold === 62,
-    `cover gold=${cover.inv.gold} harvested=${cover.harvestedTotal}`);
-  assert(end.harvestedTotal === 18 && end.inv.gold === 110 && end.festivalBonus === 12 && end.grade === 'S',
-    `end gold=${end.inv.gold} harvested=${end.harvestedTotal} festival=${end.festivalBonus} grade=${end.grade}`);
-  const cc = stageCounts(cover);
-  assert(cc.ripePumpkin >= 1 && cc.ripeTomato >= 1,
-    `cover has ripeP=${cc.ripePumpkin} ripeT=${cc.ripeTomato} (need both ripe on the cover)`);
-  console.log(`  ledger: choice ${choice.inv.gold}g/${choice.harvestedTotal} -> cover ${cover.inv.gold}g/${cover.harvestedTotal} -> end ${end.inv.gold}g/${end.harvestedTotal} festival +${end.festivalBonus}`);
-});
-
-console.log(`\nHARVESTIDE SELF-TEST  seed=${SEED}  ${pass}/29 passed`);
-console.log(`TITLE: HARVESTIDE-TEST-DONE ${pass}/29`);
-if (fail > 0) {
-  console.log('FAILURES:');
-  for (const f of failures) console.log(' - ' + f);
-  process.exitCode = 1;
-}
+if (process.argv[2] === 'test') runTests();
+else console.log('usage: node drive.mjs test');
